@@ -1,0 +1,53 @@
+#!/bin/bash
+# nm-host - host-side gate registration helper for nomount.
+#
+# regns-auto: poll for the Waydroid container's init HOST pid and write it to
+# the nm_waydroid_init_pid module parameter (PHASE2 design doc section 4.2).
+# The gate setter climbs same-namespace ancestors, so any pid from the
+# container's MAIN mount namespace works; the host namespace is rejected
+# explicitly (fail closed) and <= 0 unregisters (rollback step 2a).
+#
+# Registration is host-only BY DESIGN: there is no keyring command that can
+# register or steer the gate from inside the container.
+[ $EUID = 0 ] || {
+  echo "${0##*/}: Please run as root."
+  exit 1
+}
+
+PARAM=/sys/module/nomount/parameters/nm_waydroid_init_pid
+TIMEOUT=${NOMOUNT_REGNS_TIMEOUT:-120}
+POLL_INTERVAL=2
+
+case "$1" in
+regns-auto)
+  if [ ! -w "$PARAM" ]; then
+    echo "${0##*/}: $PARAM not writable - is the nomount LKM loaded?"
+    exit 1
+  fi
+  deadline=$(( $(date +%s) + TIMEOUT ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    # Host pid of the container's MAIN-namespace init.  lxc-info -P /var/lib/waydroid/lxc -p reports
+    # the HOST pid of the container init (do NOT use 'waydroid shell pidof
+    # init' - inside the container that resolves to 1, which is the
+    # container's pid namespace, not a host pid).
+    PID=$(lxc-info -P /var/lib/waydroid/lxc -n waydroid -p 2>/dev/null | awk '{print $2}')
+    if [ -n "$PID" ] && [ "$PID" -gt 1 ] 2>/dev/null; then
+      if echo "$PID" > "$PARAM" 2>/dev/null; then
+        echo "${0##*/}: registered container init host pid $PID (see 'dmesg | grep \"nomount: gate\"' for the pinned mnt_ns)."
+        exit 0
+      fi
+    fi
+    sleep "$POLL_INTERVAL"
+  done
+  echo "${0##*/}: timed out waiting for the Waydroid container init - the gate stays closed for everyone (fail closed)."
+  exit 1
+  ;;
+unregns)
+  echo -1 > "$PARAM" && \
+    echo "${0##*/}: gate unregistered - strict mode answers false for everyone."
+  ;;
+*)
+  echo "usage: nm-host regns-auto|unregns" >&2
+  exit 2
+  ;;
+esac

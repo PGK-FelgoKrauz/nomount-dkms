@@ -1,0 +1,67 @@
+#!/bin/bash
+# load-nomount - locate, decompress and absolutize-load nomount.ko (host side).
+#
+# Stack convention (mirrors kernelsu-dkms load-kernelsu.in load_one()):
+#   - locate via `modinfo -n nomount` (kmod resolves compressed modules and
+#     both /usr/lib/modules and the /lib symlink); glob fallback over
+#     {updates/dkms,updates,extra} for pre-depmod installs.  NO hardcoded
+#     /lib/modules/%v/extra/nomount.ko path - on this host DKMS installs
+#     compressed modules under /usr/lib/modules/%v/updates/dkms/ as
+#     nomount.ko.zst (PHASE2 design doc section 4.2, fix 4);
+#   - decompress BEFORE piping (zstdcat/xzcat/gzip -dc selected by extension):
+#     the modloader consumes a raw binary stream, kmod's transparent
+#     compression does not apply to a pipe;
+#   - pipe into `modloader -`, which absolutizes the unexported kallsyms-only
+#     imports (init_nsproxy, find_task_by_vpid, put_mnt_ns / mnt_ns_release -
+#     see kernel/src/imports_guard.c).  Plain insmod fails on them by
+#     construction; that IS the fail-closed loader requirement.
+#
+# Fail-closed behavior:
+#   - refuse to load when susfs_guard_lkm is absent (gate ordering precedes
+#     nomount - PHASE2 section 4.2);
+#   - exit 0 with a notice when the module is not installed for the running
+#     kernel, so a pending DKMS rebuild can never block boot.
+[ $EUID = 0 ] || {
+  echo "${0##*/}: Please run as root."
+  exit 1
+}
+
+KVERSION=$(uname -r)
+
+if ! lsmod | grep -qw susfs_guard_lkm; then
+  echo "${0##*/}: susfs_guard_lkm is not loaded - refusing (fail closed)."
+  exit 1
+fi
+
+if lsmod | grep -qw nomount; then
+  echo "${0##*/}: nomount already loaded."
+  exit 0
+fi
+
+KO=$(modinfo -n nomount 2>/dev/null) || KO=""
+if [ -z "$KO" ]; then
+  KO=$(find "/usr/lib/modules/$KVERSION/updates/dkms" \
+            "/usr/lib/modules/$KVERSION/updates" \
+            "/usr/lib/modules/$KVERSION/extra" \
+            -iname 'nomount.ko*' 2>/dev/null | head -n1)
+fi
+
+if [ -z "$KO" ]; then
+  echo "${0##*/}: nomount is not installed for kernel '$KVERSION' - skipping (not an error)."
+  exit 0
+fi
+
+case "$KO" in
+  *.zst) GET_CMD="zstdcat" ;;
+  *.xz)  GET_CMD="xzcat" ;;
+  *.gz)  GET_CMD="gzip -dc" ;;
+  *)     GET_CMD="cat" ;;
+esac
+
+# Strict gate default (PHASE2 section 3.1): nothing is a target until
+# `nm-host regns-auto` registers the container pid.  The (debug-only) ungated
+# override is a sysfs write AFTER load - `echo 0 >
+# /sys/module/nomount/parameters/nm_waydroid_gate` - and applies to the whole
+# host; it is NEVER a rollback state.
+$GET_CMD "$KO" | modloader -
+echo "${0##*/}: nomount loaded from $KO (strict gate armed; register the container with 'nm-host regns-auto')."

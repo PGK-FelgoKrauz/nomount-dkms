@@ -1,0 +1,551 @@
+From 198b4f80f2ffb57fa3636193dd4aec34e395b631 Mon Sep 17 00:00:00 2001
+From: port <port@local>
+Date: Mon, 30 Nov 2026 15:15:21 +0000
+Subject: [PATCH] kernel: WAYDROID_HOST_PORT build enablement + compat
+ generators (0002)
+
+---
+ kernel/src/Makefile                   |  32 +++
+ kernel/src/compat/gen-mount-compat.sh | 289 ++++++++++++++++++++++++++
+ kernel/src/compat/gen-nm-compat.sh    | 158 ++++++++++++++
+ kernel/src/nomount.c                  |   4 +
+ 4 files changed, 483 insertions(+)
+ create mode 100755 kernel/src/compat/gen-mount-compat.sh
+ create mode 100755 kernel/src/compat/gen-nm-compat.sh
+
+diff --git a/kernel/src/Makefile b/kernel/src/Makefile
+index cb4d3ee..955e800 100644
+--- a/kernel/src/Makefile
++++ b/kernel/src/Makefile
+@@ -1,8 +1,4 @@
+ # Makefile for NoMount
+ 
+-ifeq ($(filter /%,$(src)),)
+-NM_REAL_PATH := $(realpath $(srctree)/$(src))
+-else
+-NM_REAL_PATH := $(realpath $(src))
+-endif
++NM_REAL_PATH := $(patsubst %/,%,$(dir $(realpath $(lastword $(MAKEFILE_LIST)))))
+ 
+@@ -20,6 +16,38 @@ endif
+ obj-$(CONFIG_NOMOUNT) += nomount.o
+ ccflags-y += -std=gnu11 -Wno-declaration-after-statement -O3 -fno-stack-protector
+ 
++# ---------------------------------------------------------------------------
++# WAYDROID_HOST_PORT: out-of-tree DKMS build for the desktop stack
++# (PGK-FelgoKrauz/nomount-dkms, kernel 7.3.5-2-cachyos-deckify).
++#
++# CONFIG_NOMOUNT only exists for in-tree builds (Kconfig); origin-undefined is
++# therefore the unambiguous signature of an out-of-tree `make -C KDIR M=...`
++# build.  In that mode we (a) default the module on, (b) enable the port
++# layer (GKI-only constructs are compiled out - see nomount.c), and (c) put
++# the BTF-generated compat dir on the include path for nm_gate.c.
++#
++# IBT note (CONFIG_X86_KERNEL_IBT=y on this host): -fcf-protection comes from
++# the kernel's own KBUILD_CFLAGS and MUST NOT be overridden here - every
++# hijacked callback needs its endbr64 (PHASE2 design doc section 4.4).
++# ---------------------------------------------------------------------------
++ifeq ($(origin CONFIG_NOMOUNT),undefined)
++obj-m += nomount.o
++ccflags-y += -DWAYDROID_HOST_PORT=1
++
++NM_MOUNT_H_DIR := $(if $(wildcard $(srctree)/fs/mount.h),$(srctree)/fs,$(NM_REAL_PATH)/compat)
++ccflags-y += -I$(NM_MOUNT_H_DIR)
++
++ifneq ($(strip $(KERNELRELEASE)),)
++NM_COMPAT_STAMP := $(shell sed -n 's|^[[:space:]/*-]*target kernel:[[:space:]]*\(.*\)$$|\1|p' $(NM_REAL_PATH)/compat/nm-compat.h 2>/dev/null | head -n1)
++ifneq ($(NM_COMPAT_STAMP),$(KERNELRELEASE))
++$(warning compat/ headers are missing or were generated for "$(NM_COMPAT_STAMP)", not "$(KERNELRELEASE)":)
++$(warning   run: sh kernel/src/compat/gen-mount-compat.sh $(KERNELRELEASE) <kernel_build_dir>)
++$(warning   and: sh kernel/src/compat/gen-nm-compat.sh   $(KERNELRELEASE) <kernel_build_dir>)
++$(warning   (dkms PRE_BUILD does this automatically))
++endif
++endif
++endif
++
+ ifeq ($(shell grep -qE '\(\*[[:space:]]*__get\)' $(srctree)/include/linux/xattr.h 2>/dev/null && echo 1 || echo 0),1)
+ ccflags-y += -DNM_HAS_XATTR__GET
+ endif
+diff --git a/kernel/src/compat/gen-mount-compat.sh b/kernel/src/compat/gen-mount-compat.sh
+new file mode 100755
+index 0000000..435ae57
+--- /dev/null
++++ b/kernel/src/compat/gen-mount-compat.sh
+@@ -0,0 +1,289 @@
++#!/bin/sh
++# gen-mount-compat.sh - regenerate compat/mount.h + compat/mnt_ns_fields.h
++# for the kernel the module is being built FOR.
++#
++# The kernel's private fs/mount.h (struct mount, struct mnt_namespace,
++# real_mount()) does not exist in a headers-only DKMS tree, and hardcoding a
++# layout is exactly how a port breaks: the struct changed its namespace list
++# from list_head to rb_root in 6.12 and its lifetime refcount from
++# count/nscount to a passive model on 7.x, and BORE-style vendor trees move
++# task_struct around freely (this module never touches task_struct by
++# offset).  The ONLY authoritative sources are the target kernel's own
++# fs/mount.h (when its build tree ships it) or its BTF.
++#
++# Usage (cwd does not matter; outputs land next to this script):
++#   gen-mount-compat.sh [target_kernel_version] [kernel_build_dir]
++#
++#   $1 / $KVER   kernel the module is built for (default: uname -r).
++#   $2 / $KDIR   the target kernel's prepared build tree (default: none).
++#
++# Output selection - the refcount macro MUST match the struct the module
++# compiles against, whichever source provides it:
++#   1. $KDIR/fs/mount.h exists: the nomount Makefile uses that file for the
++#      structs, so the macro is parsed from it; compat/mount.h becomes a
++#      stub (never included).  NO BTF and no extraction tooling is needed
++#      in this mode.
++#   2. headers-only tree: structs AND macro come from the target kernel's
++#      BTF, so compat/mount.h carries the exact layouts.
++#
++# BTF source (ONLY consulted in case 2), in order:
++#   1. /lib/modules/$KVER/vmlinux      ELF with .BTF (distro -debug package)
++#   2. /sys/kernel/btf/vmlinux         the RUNNING kernel's BTF - used ONLY
++#                                      when $KVER equals uname -r; building
++#                                      for another kernel with the running
++#                                      kernel's BTF would silently produce
++#                                      the wrong layouts, so that case
++#                                      refuses instead.
++# Tool: pahole (dwarves) preferred, bpftool as fallback.
++#
++# Where regeneration is wired (comment parity with the packaging; keep all
++# three in sync when touching this script):
++#   - dkms.conf PRE_BUILD runs this generator FIRST, passing ${kernelver}
++#     ${kernel_source_dir}, then gen-nm-compat.sh (the normal DKMS path);
++#   - dkms/Makefile's `prepare` target (also its default `all` dependency)
++#     runs both generators idempotently before `make modules` (manual
++#     dkms-wrapper builds);
++#   - kernel/src/Makefile does NOT regenerate anything: it only WARNS when
++#     compat/nm-compat.h is missing or stamped for a different kernel
++#     release, and the warning tells the builder to run these scripts (or
++#     let dkms PRE_BUILD / `make prepare` do it).
++
++set -eu
++
++SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
++OUT_MOUNT="$SCRIPT_DIR/mount.h"
++OUT_FIELDS="$SCRIPT_DIR/mnt_ns_fields.h"
++
++KVER="${1:-${KVER:-}}"
++KDIR="${2:-${KDIR:-}}"
++RUNNING=$(uname -r)
++
++# Default target = the running kernel (the common manual-build case, and the
++# BTF check below accepts exactly that).  Builders that target ANOTHER kernel
++# must pass it explicitly - dkms.conf's PRE_BUILD does, via ${kernelver}.
++[ -n "$KVER" ] || KVER="$RUNNING"
++
++PAHOLE="${PAHOLE:-pahole}"
++BPFTOOL="${BPFTOOL:-bpftool}"
++
++die() { echo "gen-mount-compat: $*" >&2; exit 1; }
++
++# ---- struct extraction (BTF path) --------------------------------------------
++extract() {
++    # extract <name>: prints "struct <name> {...};" in C form from BTF
++    if command -v "$PAHOLE" >/dev/null 2>&1; then
++        "$PAHOLE" -F btf -C "$1" "$BTF" 2>/dev/null && return 0
++    fi
++    if command -v "$BPFTOOL" >/dev/null 2>&1; then
++        "$BPFTOOL" btf dump file "$BTF" format c 2>/dev/null | \
++        awk -v want="struct $1 {" '
++            $0 == want { inb = 1; depth = 0 }
++            inb {
++                print
++                o = gsub(/{/, "{"); c = gsub(/}/, "}")
++                depth += o - c
++                if (depth == 0)
++                    exit
++            }'
++        return 0
++    fi
++    return 1
++}
++
++field() { echo "$1" | grep -Eq "[[:space:].]$2[[:space:]]*[;[]" && echo yes || echo no; }
++
++MOUNT_C=""
++MNTNS_C=""
++REFCOUNT_SOURCE=""
++TREE_MOUNT_H=""
++BTF=""
++
++# ---- struct source ------------------------------------------------------------
++if [ -n "$KDIR" ] && [ -r "$KDIR/fs/mount.h" ]; then
++    TREE_MOUNT_H="$KDIR/fs/mount.h"
++    MNTNS_C=$(awk '
++        /^struct mnt_namespace \{/ { inb = 1; depth = 0 }
++        inb {
++            print
++            o = gsub(/\{/, "{"); c = gsub(/}/, "}")
++            depth += o - c
++            if (depth == 0)
++                exit
++        }' "$TREE_MOUNT_H")
++    [ -n "$MNTNS_C" ] || die "could not parse struct mnt_namespace out of $TREE_MOUNT_H"
++    REFCOUNT_SOURCE="$TREE_MOUNT_H"
++else
++    # BTF source check lives INSIDE the no-fs/mount.h branch: a build that
++    # uses the tree's own fs/mount.h needs neither BTF nor an extractor, and
++    # must not fail when the running/target kernel ships no BTF at all.
++    if [ -r "/lib/modules/$KVER/vmlinux" ]; then
++        BTF="/lib/modules/$KVER/vmlinux"
++    elif [ "$KVER" = "$RUNNING" ] && [ -r /sys/kernel/btf/vmlinux ]; then
++        BTF=/sys/kernel/btf/vmlinux
++    else
++        die "no BTF for the target kernel '$KVER':
++  - '$KDIR/fs/mount.h' is absent (headers-only DKMS tree), and
++  - '/lib/modules/$KVER/vmlinux' is absent (install the matching -debug
++    package, e.g. linux-cachyos-debug, or copy vmlinux there), and
++  - /sys/kernel/btf/vmlinux belongs to '$RUNNING', which is not the target
++    (building for a different kernel with the running kernel's BTF would
++    produce wrong struct layouts).
++Aborting: the module must not be compiled against guessed mount layouts."
++    fi
++    command -v "$PAHOLE" >/dev/null 2>&1 || command -v "$BPFTOOL" >/dev/null 2>&1 || \
++        die "neither pahole (dwarves) nor bpftool is installed - install 'dwarves'"
++    MOUNT_C=$(extract mount) || die "failed to extract 'struct mount' from $BTF"
++    MNTNS_C=$(extract mnt_namespace) || die "failed to extract 'struct mnt_namespace' from $BTF"
++    REFCOUNT_SOURCE="$BTF"
++fi
++
++# ---- lifetime refcount field: passive (7.x) / count (5.11..6.x) / nscount (<=5.10)
++if [ "$(field "$MNTNS_C" passive)" = yes ]; then
++    REFCOUNT_FIELD=passive
++elif [ "$(field "$MNTNS_C" count)" = yes ]; then
++    REFCOUNT_FIELD=count
++elif [ "$(field "$MNTNS_C" nscount)" = yes ]; then
++    REFCOUNT_FIELD=nscount
++else
++    die "struct mnt_namespace ($REFCOUNT_SOURCE) has none of passive/count/nscount - unknown lifetime model, refusing to guess"
++fi
++
++# ...and its TYPE: 5.10's count is an atomic_t, 5.11+ (and the 7.x passive
++# model) use refcount_t - the pin helper in nm_gate.c needs both facts.
++REFCOUNT_TYPE=$(echo "$MNTNS_C" | grep -E "[[:space:]](atomic_t|refcount_t)[[:space:]]+$REFCOUNT_FIELD[[:space:]]*;" | head -n1 | sed -E 's/.*[[:space:]](atomic_t|refcount_t)[[:space:]]+.*/\1/')
++[ -n "$REFCOUNT_TYPE" ] || die "could not determine the type of mnt_namespace->$REFCOUNT_FIELD ($REFCOUNT_SOURCE)"
++
++REFCOUNT_DEFINE=""
++if [ "$REFCOUNT_TYPE" = atomic_t ]; then
++    REFCOUNT_DEFINE="
++/* mnt_namespace->$REFCOUNT_FIELD is an atomic_t (5.10-era), not a refcount_t */
++#define NM_MNT_NS_FIELD_ATOMIC 1"
++fi
++
++# ---- validate the BTF structs (compat path only) ------------------------------
++if [ -n "$MOUNT_C" ]; then
++    [ "$(field "$MOUNT_C" mnt_parent)" = yes ]     || die "struct mount has no mnt_parent (unexpected BTF?)"
++    [ "$(field "$MOUNT_C" mnt_mountpoint)" = yes ] || die "struct mount has no mnt_mountpoint"
++    [ "$(field "$MOUNT_C" mnt_ns)" = yes ]         || die "struct mount has no mnt_ns"
++    [ "$(field "$MOUNT_C" mnt_devname)" = yes ]    || die "struct mount has no mnt_devname"
++    [ "$(field "$MOUNT_C" mnt_id)" = yes ]         || die "struct mount has no mnt_id"
++    echo "$MOUNT_C" | grep -Eq "[[:space:]]mnt[[:space:]]*;" || die "struct mount has no embedded 'mnt' (vfsmount)"
++    { [ "$(field "$MOUNT_C" mnt_list)" = yes ] || [ "$(field "$MOUNT_C" mnt_node)" = yes ]; } || \
++        die "struct mount has neither mnt_list (<=6.11) nor mnt_node (>=6.12) - unknown layout"
++    [ "$(field "$MNTNS_C" mounts)" = yes ] || [ "$(field "$MNTNS_C" list)" = yes ] || \
++        die "struct mnt_namespace has neither mounts (rb_root, >=6.12) nor list (list_head, <=6.11)"
++fi
++
++# ---- write outputs (atomic: tmp + mv) -----------------------------------------
++TMP_FIELDS=$(mktemp "$SCRIPT_DIR/.mnt_ns_fields.h.XXXXXX")
++TMP_MOUNT=$(mktemp "$SCRIPT_DIR/.mount.h.XXXXXX")
++trap 'rm -f "$TMP_FIELDS" "$TMP_MOUNT" 2>/dev/null' EXIT
++
++cat > "$TMP_FIELDS" << EOF
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * compat/mnt_ns_fields.h - GENERATED by gen-mount-compat.sh for kernel
++ * $KVER, from $REFCOUNT_SOURCE.  Do not edit; regenerate on the build host.
++ *
++ * The lifetime refcount field of struct mnt_namespace was renamed across
++ * kernel generations and nm_gate.c must pin/unpin whichever one the
++ * structs this module compiled against carry:
++ *   passive : the 7.x model - a passive ref keeps the struct alive without
++ *             pinning its mounts; dropped by the static mnt_ns_release()
++ *   count   : 5.11..6.x     - dropped by put_mnt_ns()
++ *   nscount : <= 5.10       - atomic_t, dropped by put_mnt_ns()
++ */
++#ifndef __NM_COMPAT_MNT_NS_FIELDS_H
++#define __NM_COMPAT_MNT_NS_FIELDS_H
++
++#define NM_MNT_NS_HAS_$(echo "$REFCOUNT_FIELD" | tr 'a-z' 'A-Z') 1
++${REFCOUNT_DEFINE}
++
++#endif /* __NM_COMPAT_MNT_NS_FIELDS_H */
++EOF
++
++if [ -n "$MOUNT_C" ]; then
++    cat > "$TMP_MOUNT" << EOF
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * compat/mount.h - BTF-derived replacement for the kernel's private fs/mount.h.
++ *
++ * GENERATED FILE - do not edit by hand; regenerate with gen-mount-compat.sh
++ * on the host that will run this module.  Only used when the build tree has
++ * no fs/mount.h (headers-only DKMS trees); otherwise the real thing wins.
++ *
++ * target kernel: $KVER
++ * BTF source:    $BTF
++ *
++ * Contains exactly what the gate consumes from fs/mount.h: struct mount,
++ * struct mnt_namespace and real_mount().  Field order and types come from
++ * that BTF, which is authoritative for its own (possibly vendor patched,
++ * BORE-scheduled, LTO/CFI-built) layouts.
++ */
++#ifndef __NM_COMPAT_MOUNT_H
++#define __NM_COMPAT_MOUNT_H
++
++#include <linux/types.h>
++#include <linux/list.h>
++#include <linux/mount.h>        /* struct vfsmount, MNT_* flags */
++#include <linux/ns_common.h>    /* struct ns_common */
++#include <linux/spinlock.h>
++#include <linux/wait.h>         /* wait_queue_head_t */
++#include <linux/atomic.h>
++#include <linux/rcupdate.h>
++#include <linux/fsnotify_backend.h>
++
++EOF
++    echo "/* ---- extracted from BTF: struct mount ---- */" >> "$TMP_MOUNT"
++    printf '%s\n\n' "$MOUNT_C" >> "$TMP_MOUNT"
++    echo "/* ---- extracted from BTF: struct mnt_namespace ---- */" >> "$TMP_MOUNT"
++    printf '%s\n\n' "$MNTNS_C" >> "$TMP_MOUNT"
++    cat >> "$TMP_MOUNT" << 'EOF'
++/* ---- from fs/mount.h (layout-independent helpers) ---- */
++
++static inline struct mount *real_mount(struct vfsmount *mnt)
++{
++        return container_of(mnt, struct mount, mnt);
++}
++
++static inline int is_mounted(struct vfsmount *mnt)
++{
++        /* matching fs/mount.h: an internal vfsmount is mounted iff its
++         * namespace is set; NULL mnt_ns only ever occurs on internal mounts */
++        return mnt != NULL && real_mount(mnt)->mnt_ns != NULL;
++}
++
++#endif /* __NM_COMPAT_MOUNT_H */
++EOF
++else
++    # The build tree ships fs/mount.h: the nomount Makefile uses THAT for the
++    # structs, so this compat copy is never included.  It still exists as
++    # the bootstrap/staleness marker (the nomount Makefile greps it).
++    cat > "$TMP_MOUNT" << EOF
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * compat/mount.h - NOT USED in this build: the build tree ships its own
++ * fs/mount.h ($TREE_MOUNT_H) and the nomount Makefile prefers it.  Generated by
++ * gen-mount-compat.sh; a headers-only tree regenerates this file with the
++ * BTF-derived struct definitions instead.
++ *
++ * target kernel: $KVER
++ */
++#ifndef __NM_COMPAT_MOUNT_H
++#define __NM_COMPAT_MOUNT_H
++#include <linux/mount.h>
++/* real_mount() keeps this file self-contained if a stray include reaches
++ * it; the structs come from the kernel's own fs/mount.h in this mode. */
++static inline struct mount *real_mount(struct vfsmount *mnt)
++{
++        return container_of(mnt, struct mount, mnt);
++}
++#endif /* __NM_COMPAT_MOUNT_H */
++EOF
++fi
++
++mv "$TMP_FIELDS" "$OUT_FIELDS"
++mv "$TMP_MOUNT" "$OUT_MOUNT"
++trap - EXIT
++
++echo "gen-mount-compat: wrote $OUT_MOUNT and $OUT_FIELDS (kernel $KVER, refcount field: $REFCOUNT_FIELD from $REFCOUNT_SOURCE, structs: ${MOUNT_C:+BTF $BTF}${TREE_MOUNT_H:+tree fs/mount.h})"
+diff --git a/kernel/src/compat/gen-nm-compat.sh b/kernel/src/compat/gen-nm-compat.sh
+new file mode 100755
+index 0000000..04a4e5e
+--- /dev/null
++++ b/kernel/src/compat/gen-nm-compat.sh
+@@ -0,0 +1,158 @@
++#!/bin/sh
++# gen-nm-compat.sh - verify NoMount's build assumptions against the TARGET
++# kernel's own headers/config, then record the results in compat/nm-compat.h.
++#
++# Mirrors the susfs rule: guessed layouts are refused.  Every check below
++# either passes, or fails the build with a named, actionable error.  Nothing
++# here invents code for a shape that was not verified.
++#
++# Reconciled against the 7.3.5-2-cachyos-deckify header extract
++# (nomount_headers_735.txt, PHASE2 design doc sections 2.4/2.5/8):
++#   - lookup_one / lookup_one_unlocked: declared (namei.h) AND exported
++#     (Module.symvers) - the upstream >= 6.16 arm of nm_lookup_one_len_unlocked
++#     holds verbatim, no shim body needed;
++#   - dentry_operations.d_revalidate: 4-param (inode, qstr, dentry, flags) -
++#     upstream's >= 6.14 arm is correct;
++#   - file_operations: iterate_shared present, legacy `iterate` member gone,
++#     fop_flags member new (carried by whole-struct clones);
++#   - fs/mount.h + fs/namespace.c do NOT ship in headers packages -> the
++#     mnt_namespace compat copy MUST come from BTF (gen-mount-compat.sh);
++#   - CONFIG_KEYS=y, CONFIG_X86_KERNEL_IBT=y, CONFIG_KALLSYMS_ALL=y,
++#     CONFIG_MODULE_SIG=y with SIG_FORCE unset, CONFIG_MODULE_COMPRESS_ZSTD=y;
++#     CONFIG_CFI_CLANG was NOT in the extract -> recorded here, not assumed.
++#
++# Usage: gen-nm-compat.sh [target_kernel_version] [kernel_build_dir]
++#   $1 / KVER  kernel the module is built for (default: uname -r)
++#   $2 / KDIR  the target kernel's prepared build tree (default:
++#              /lib/modules/$KVER/build)
++# Wired as dkms.conf PRE_BUILD (second stage, after gen-mount-compat.sh).
++
++set -eu
++
++KVER="${1:-${KVER:-}}"
++KDIR="${2:-${KDIR:-}}"
++RUNNING=$(uname -r)
++[ -n "$KVER" ] || KVER="$RUNNING"
++[ -n "$KDIR" ] || KDIR="/lib/modules/$KVER/build"
++
++SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
++OUT_H="$SCRIPT_DIR/nm-compat.h"
++
++die() { echo "gen-nm-compat: ERROR: $*" >&2; exit 1; }
++note() { echo "gen-nm-compat: $*"; }
++
++[ -d "$KDIR" ] || die "kernel build tree '$KDIR' not found - install the headers for $KVER"
++SYMVERS="$KDIR/Module.symvers"
++[ -r "$SYMVERS" ] || die "$SYMVERS missing - incomplete headers package"
++
++# ---- exported symbols nomount needs (Module.symvers) -------------------------
++# Extract-confirmed set (nomount_headers_735.txt sections 14/15); a missing
++# entry here means the arm selection or the loader contract is wrong.
++for sym in vfs_getattr_nosec dentry_open path_put lookup_one \
++           lookup_one_unlocked iterate_dir d_drop d_alloc d_instantiate d_add; do
++    grep -qE "(^|[[:space:]])$sym[[:space:]]+vmlinux[[:space:]]+EXPORT_SYMBOL" "$SYMVERS" \
++        || die "$sym is not exported by this kernel's Module.symvers - the >=6.16 qstr path or a call site needs review"
++done
++note "Module.symvers: all 10 required exports present"
++
++# ---- prototypes that pick an upstream arm ------------------------------------
++NAMEI_H="$KDIR/include/linux/namei.h"
++[ -r "$NAMEI_H" ] || die "$NAMEI_H missing"
++grep -q 'struct dentry \*lookup_one_unlocked(struct mnt_idmap \*' "$NAMEI_H" \
++    || die "lookup_one_unlocked does not have the mnt_idmap-first prototype - the >=6.16 arm of nm_lookup_one_len_unlocked does NOT hold; stop and re-derive (PHASE2 section 2.3)"
++
++DCACHE_H="$KDIR/include/linux/dcache.h"
++[ -r "$DCACHE_H" ] || die "$DCACHE_H missing"
++if grep -q 'int (\*d_revalidate)(struct inode \*, const struct qstr \*,' "$DCACHE_H"; then
++    DREV=4param
++elif grep -q 'int (\*d_revalidate)(struct dentry \*, unsigned int);' "$DCACHE_H"; then
++    DREV=2param
++else
++    die "dentry_operations.d_revalidate shape unrecognized in $DCACHE_H - do not guess; extend this probe"
++fi
++case "$DREV" in
++    4param) [ "$(printf '%s' "$KVER" | awk -F. '{print ($1*65536)+($2*256)+$3}')" -ge "$(printf '6.14.0' | awk -F. '{print ($1*65536)+($2*256)+$3}')" ] \
++        || die "4-param d_revalidate on kernel < 6.14 - upstream guard would compile the wrong arm" ;;
++    2param) [ "$(printf '%s' "$KVER" | awk -F. '{print ($1*65536)+($2*256)+$3}')" -lt "$(printf '6.14.0' | awk -F. '{print ($1*65536)+($2*256)+$3}')" ] \
++        || die "2-param d_revalidate on kernel >= 6.14 - upstream guard would compile the wrong arm" ;;
++esac
++note "d_revalidate: $DREV form - matches the selected upstream arm"
++
++FS_H="$KDIR/include/linux/fs.h"
++[ -r "$FS_H" ] || die "$FS_H missing"
++grep -q 'iterate_shared' "$FS_H" || die "file_operations.iterate_shared absent - no readdir hook target"
++HAS_FOP_FLAGS=no
++grep -q 'fop_flags_t[[:space:]]*fop_flags' "$FS_H" && HAS_FOP_FLAGS=yes
++
++# ---- config facts -------------------------------------------------------------
++CONF="$KDIR/.config"
++[ -r "$CONF" ] || CONF=""
++cfg() { # cfg <name> -> prints y/n/m/"" ; also accepts /proc/config.gz fallback
++    if [ -n "$CONF" ]; then sed -n "s/^$1=//p" "$CONF" | head -n1
++    elif [ -r /proc/config.gz ]; then zcat /proc/config.gz | sed -n "s/^$1=//p" | head -n1
++    else echo ""
++    fi
++}
++
++[ "$(cfg CONFIG_KEYS)" = y ] || die "CONFIG_KEYS is not enabled - keyring IPC cannot work (PHASE2 section 2.2)"
++KALLSYMS=$(cfg CONFIG_KALLSYMS_ALL)
++[ "$KALLSYMS" = y ] || note "WARNING: CONFIG_KALLSYMS_ALL is not set - unexported-symbol absolutizing may have gaps"
++
++SIG_FORCE=$(cfg CONFIG_MODULE_SIG_FORCE)
++if [ "$SIG_FORCE" = y ]; then
++    die "CONFIG_MODULE_SIG_FORCE=y - unsigned DKMS builds will refuse to load; sign with the host MOK or reconfigure before any load test"
++fi
++note "module signing: MODULE_SIG=$(cfg CONFIG_MODULE_SIG), SIG_FORCE=$SIG_FORCE - unsigned load allowed (taint line expected)"
++
++CFI=$(cfg CONFIG_CFI_CLANG)
++[ "$CFI" = y ] && note "CONFIG_CFI_CLANG=y - indirect calls to resolver-found symbols need the stack's __nocfi shim (PHASE2 section 4.4)"
++
++IBT=$(cfg CONFIG_X86_KERNEL_IBT)
++[ "$IBT" = y ] && note "CONFIG_X86_KERNEL_IBT=y - keep kernel ccflags (endbr64 inherited); verify with objdump after build (T1)"
++
++# ---- private-struct source (cross-check with gen-mount-compat.sh) -------------
++if [ -r "$KDIR/fs/mount.h" ]; then
++    MNTNS_SRC="tree fs/mount.h"
++elif [ -r "/lib/modules/$KVER/vmlinux" ]; then
++    MNTNS_SRC="BTF /lib/modules/$KVER/vmlinux"
++elif [ "$KVER" = "$RUNNING" ] && [ -r /sys/kernel/btf/vmlinux ]; then
++    MNTNS_SRC="BTF /sys/kernel/btf/vmlinux"
++else
++    die "no fs/mount.h in the build tree and no BTF for '$KVER' - struct mnt_namespace layouts cannot be verified; install the -debug vmlinux or build against the running kernel"
++fi
++note "mnt_namespace layout source: $MNTNS_SRC"
++
++# ---- record (atomic) ----------------------------------------------------------
++TMP=$(mktemp "$SCRIPT_DIR/.nm-compat.h.XXXXXX")
++trap 'rm -f "$TMP" 2>/dev/null' EXIT
++
++cat > "$TMP" << EOF
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * compat/nm-compat.h - GENERATED by gen-nm-compat.sh; do not edit.
++ *
++ * Verification record for the WAYDROID_HOST_PORT build.  Every fact below
++ * was checked against the target kernel's own headers/config; the build is
++ * aborted (not softened) when a check fails.  These defines are informational
++ * for the sources and for the T0/T1 review checklist.
++ *
++ * target kernel: $KVER
++ * build tree:    $KDIR
++ * mnt_ns source: $MNTNS_SRC
++ */
++#ifndef __NM_COMPAT_H
++#define __NM_COMPAT_H
++
++#define NM_TARGET_KVER          "$KVER"
++#define NM_D_REVALIDATE_4PARAM  $( [ "$DREV" = 4param ] && echo 1 || echo 0 )
++#define NM_HAS_FOP_FLAGS        $( [ "$HAS_FOP_FLAGS" = yes ] && echo 1 || echo 0 )
++#define NM_HAS_CFI_CLANG        $( [ "$CFI" = y ] && echo 1 || echo 0 )
++#define NM_HAS_KERNEL_IBT       $( [ "$IBT" = y ] && echo 1 || echo 0 )
++
++#endif /* __NM_COMPAT_H */
++EOF
++
++mv "$TMP" "$OUT_H"
++trap - EXIT
++
++echo "gen-nm-compat: wrote $OUT_H (kernel $KVER, d_revalidate=$DREV, fop_flags=$HAS_FOP_FLAGS, cfi=$CFI, ibt=$IBT)"
+diff --git a/kernel/src/nomount.c b/kernel/src/nomount.c
+index c1cb89c..7811b7c 100644
+--- a/kernel/src/nomount.c
++++ b/kernel/src/nomount.c
+@@ -2383,12 +2383,16 @@ MODULE_AUTHOR("maxsteeel");
+ MODULE_DESCRIPTION("NoMount Path Redirection VFS Subsystem");
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
++#ifndef WAYDROID_HOST_PORT
+ MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
+ MODULE_IMPORT_NS("ANDROID_GKI_VFS_EXPORT_ONLY");
++#endif /* WAYDROID_HOST_PORT: these namespaces exist only on Android GKI kernels; declaring them on a desktop kernel fails modprobe/insmod's namespace import check (PHASE2 design doc section 2.1) */
+ #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)
++#ifndef WAYDROID_HOST_PORT
+ MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+ MODULE_IMPORT_NS(ANDROID_GKI_VFS_EXPORT_ONLY);
+ #endif
++#endif
+ 
+ fs_initcall(nomount_init);
+ module_exit(nomount_exit);
+-- 
+2.47.3
+

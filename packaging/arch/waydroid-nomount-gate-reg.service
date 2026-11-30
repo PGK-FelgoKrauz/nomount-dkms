@@ -1,0 +1,36 @@
+# waydroid-nomount-gate-reg.service - register the container mnt_ns with the
+# nomount strict gate (host side).
+#
+# Until this unit succeeds, the gate answers false for EVERYONE (fail closed):
+# nomount is loaded but inert.  The metamodule's availability probe
+# (`nm version`) is a read-only command class and works pre-registration
+# (PHASE2 design doc sections 3.2/5.1), so container boot cannot false-trigger
+# disable_module while this unit is still polling.
+#
+# Restart hardening (live-validated layout): regns-auto can fail while the
+# Waydroid Android session comes up late after boot (TimeoutStartSec=150).
+# With Restart=on-failure + RestartSec=5 the unit retries indefinitely and
+# StartLimitIntervalSec=0 removes the default start-rate limit so the retries
+# never collapse into a permanent start-limit-hit.  ExecStop (unregns) runs on
+# the clean-stop path (BindsTo -> container stop); a failed ExecStart leaves
+# the gate closed anyway (fail closed).
+[Unit]
+Description=Register Waydroid container mnt_ns with nomount strict gate
+Documentation=https://github.com/PGK-FelgoKrauz/nomount-dkms
+Requires=waydroid-nomount-load.service
+After=waydroid-nomount-load.service waydroid-container.service
+Before=waydroid-kernelsu-boot.service
+BindsTo=waydroid-container.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nm-host regns-auto
+ExecStop=/usr/bin/nm-host unregns
+TimeoutStartSec=150
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=waydroid-container.service

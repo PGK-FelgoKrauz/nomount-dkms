@@ -1,0 +1,97 @@
+# shellcheck shell=bash
+# nomount-dkms - NoMount VFS path redirection LKM, Waydroid-gated DKMS port
+# for the PGK stack (host: CachyOS x86_64, kernelsu-dkms + susfs-lkm-x64).
+#
+# Zero /var/lib/waydroid changes, zero pacman hooks (unlike kernelsu-dkms'
+# 95-kernelsu-waydroid.hook): this package must never touch the Waydroid
+# state tree (PHASE2 design doc section 6.3).
+_pkg=nomount
+_upstream_repo=nomount
+pkgname=${_pkg}-dkms
+pkgver=2.3.1+786++g6849f00
+pkgrel=1
+pkgdesc="NoMount VFS path redirection LKM (Waydroid-gated DKMS port for the PGK stack)"
+arch=('x86_64')
+url="https://github.com/maxsteeel/nomount"
+license=('GPL-2.0-only')
+depends=('dkms')
+makedepends=('git' 'gcc' 'clang' 'lld')
+optdepends=(
+        'kernelsu-dkms: KernelSU root for the Waydroid container'
+        'susfs-lkm-x64-dkms: required in practice - gate ordering and the modloader anchor precede nomount'
+        'waydroid: container the gate registers'
+        'lxc: lxc-info -P /var/lib/waydroid/lxc used by nm-host regns-auto'
+        'zstd: decompress .ko.zst for the modloader pipe'
+        'pahole: generate compat/mount.h from kernel BTF during DKMS build'
+        'bpftool: alternative BTF extraction via bpftool'
+)
+options=('!strip' '!emptydirs')
+provides=('nomount')
+conflicts=('nomount')
+
+source=(
+        "${_upstream_repo}::git+${url}#commit=6849f00"
+        '0002-waydroid-host-port.patch'
+        '0003-nm-gate.patch'
+        '0004-waydroid-module-and-packaging.patch'
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+pkgver() {
+        cd "$srcdir/${_upstream_repo}"
+        printf "%s+%s+%sg%s" "2.3.1" "$(git rev-list --count HEAD)" "+" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+        cd "$srcdir/${_upstream_repo}"
+        patch -Np1 --forward <"$srcdir/0002-waydroid-host-port.patch"
+        patch -Np1 --forward <"$srcdir/0003-nm-gate.patch"
+        patch -Np1 --forward <"$srcdir/0004-waydroid-module-and-packaging.patch"
+}
+
+build() {
+        local _repo_root
+        _repo_root="$(realpath "$startdir/../..")"
+
+        # host CLI (installed as nomount-nm; /usr/bin/nm belongs to binutils).
+        # The Android-side binary ships prebuilt in the metamodule ZIP.
+        make -C "$srcdir/${_upstream_repo}/userspace" CC=gcc CFLAGS="-O2 -Wall -Wextra -std=gnu11"
+}
+
+package() {
+        local _repo_root
+        _repo_root="$(realpath "$startdir/../..")"
+        local src="$srcdir/${_upstream_repo}"
+        local dest="$pkgdir/usr/src/${_pkg}-${pkgver}"
+
+        install -d "$dest" \
+                "$pkgdir/usr/lib/modprobe.d" \
+                "$pkgdir/usr/lib/systemd/system" \
+                "$pkgdir/usr/bin" \
+                "$pkgdir/usr/share/licenses/${pkgname}"
+
+        # DKMS source tree (patched kernel module + compat generators + wrappers)
+        cp -r "$src/kernel" "$dest/kernel"
+        install -m644 "$_repo_root/dkms/dkms.conf" "$dest/dkms.conf"
+        install -m644 "$_repo_root/dkms/Makefile" "$dest/Makefile"
+        sed -e "s/@PKGVER@/${pkgver}/g" -i "$dest/dkms.conf"
+
+        # host tooling
+        install -m755 "$_repo_root/packaging/arch/load-nomount" \
+                "$_repo_root/packaging/arch/unload-nomount" \
+                "$_repo_root/packaging/arch/nm-host" \
+                "$pkgdir/usr/bin/"
+        install -m644 "$_repo_root/packaging/arch/00-nomount.conf" \
+                "$pkgdir/usr/lib/modprobe.d/00-nomount.conf"
+        install -m644 "$_repo_root/packaging/arch/waydroid-nomount-load.service" \
+                "$_repo_root/packaging/arch/waydroid-nomount-gate-reg.service" \
+                "$pkgdir/usr/lib/systemd/system/"
+
+        # host CLI
+        install -m755 "$src/userspace/nm" "$pkgdir/usr/bin/nomount-nm"
+
+        # licenses / docs
+        install -m644 "$src/LICENSE" "$pkgdir/usr/share/licenses/${pkgname}/"
+        install -m644 "$src/LICENSE" "$dest/"
+        install -m644 "$_repo_root/README.md" "$dest/" 2>/dev/null || true
+}

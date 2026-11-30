@@ -1,0 +1,21 @@
+# waydroid-nomount-load.service - load the nomount DKMS LKM (host side).
+#
+# NOTE: deliberately NO ConditionPathExists on a hardcoded module path (fix 4,
+# PHASE2 design doc section 4.2): DKMS installs compressed modules under
+# /usr/lib/modules/%v/updates/dkms/ on this host, and load-nomount locates the
+# module via `modinfo -n nomount`, degrading gracefully (exit 0) when it is
+# not installed for the running kernel.
+[Unit]
+Description=Load nomount DKMS LKM (Waydroid-gated VFS redirection, strict fail-closed gate)
+Documentation=https://github.com/PGK-FelgoKrauz/nomount-dkms
+After=waydroid-susfs-gate.service waydroid-kernelsu-boot.service
+Before=waydroid-container.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/load-nomount
+ExecStop=/usr/bin/unload-nomount
+
+[Install]
+WantedBy=multi-user.target

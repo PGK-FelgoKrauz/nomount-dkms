@@ -1,0 +1,45 @@
+#!/bin/bash
+# unload-nomount - drain nomount state, then unload the LKM (host side).
+#
+# Per-command admission policy (PHASE2 design doc section 3.2): clear/del
+# commands are quiesce-class and gate-independent, so the HOST can drain the
+# container's state through the keyring channel.
+#
+# Module refcount contract (PHASE2 section 4.3): module_exit() is void and
+# cannot refuse an unload; delete_module() refuses rmmod with -EBUSY while
+# the module's self-pin is held.  The self-pin condition nm_state_live_locked()
+# counts ALL of: rule leaves, the uid exception array, AND the
+# nm_block_isolated_uids flag - so the drain must clear every one of them.
+# `nm clear all` (NM_CMD_CLEAR_ALL) does exactly that in the 0003 kernel: it
+# resets rules + uids + the block flag (the flag reset is the WAYDROID_HOST_PORT
+# addition; upstream CLEAR_ALL left the flag untouched, which kept the pin
+# held and made rmmod fail with -EBUSY - blocking fix).
+# Never force-unload: a refcount stuck > 0 after a successful clear is a
+# leak indicator (fail safe).
+[ $EUID = 0 ] || {
+  echo "${0##*/}: Please run as root."
+  exit 1
+}
+
+NM=/usr/bin/nomount-nm
+PARAM=/sys/module/nomount/parameters/nm_waydroid_init_pid
+
+if ! lsmod | grep -qw nomount; then
+  echo "${0##*/}: nomount not loaded."
+  exit 0
+fi
+
+echo "${0##*/}: unregistering the gate first (nm_waydroid_init_pid=-1 - fail-closed rollback step 2a)..."
+echo -1 > "$PARAM" 2>/dev/null || echo "${0##*/}: could not write $PARAM (continuing)."
+
+echo "${0##*/}: draining live state via keyring: rules + uid exceptions + nm_block_isolated_uids (nm clear all, quiesce-class)..."
+"$NM" clear all || echo "${0##*/}: nm clear all failed (continuing - rmmod will be refused if any state remains)."
+
+echo "${0##*/}: rmmod nomount..."
+if ! rmmod nomount; then
+  echo "${0##*/}: rmmod refused (module refcount > 0: live rules, open redirected fds, or a leak)."
+  echo "${0##*/}: check 'lsmod | grep nomount', 'waydroid shell nm rule list' and dmesg; DO NOT force-unload (PHASE2 section 4.3)."
+  exit 1
+fi
+
+echo "${0##*/}: nomount unloaded (op tables restored, RCU grace logged in dmesg)."

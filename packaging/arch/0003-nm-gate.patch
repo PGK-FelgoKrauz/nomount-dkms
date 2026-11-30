@@ -1,0 +1,1401 @@
+From c0857b44b857c1664e4f2ba938ffde315ae22b94 Mon Sep 17 00:00:00 2001
+From: port <port@local>
+Date: Mon, 30 Nov 2026 15:15:21 +0000
+Subject: [PATCH] kernel: strict Waydroid gate, per-command admission
+ policy, module-refcount drain (0003)
+
+---
+ kernel/src/Makefile        |   5 +
+ kernel/src/imports_guard.c |  21 ++
+ kernel/src/imports_guard.h |  33 ++
+ kernel/src/nm_gate.c       | 739 +++++++++++++++++++++++++++++++++++++
+ kernel/src/nm_gate.h       | 126 +++++++
+ kernel/src/nomount.c       | 238 +++++++++++-
+ kernel/src/nomount_main.c  |   2 +
+ 7 files changed, 1154 insertions(+), 10 deletions(-)
+ create mode 100644 kernel/src/imports_guard.c
+ create mode 100644 kernel/src/imports_guard.h
+ create mode 100644 kernel/src/nm_gate.c
+ create mode 100644 kernel/src/nm_gate.h
+ create mode 100644 kernel/src/nomount_main.c
+
+diff --git a/kernel/src/Makefile b/kernel/src/Makefile
+index 955e800..8a13e9a 100644
+--- a/kernel/src/Makefile
++++ b/kernel/src/Makefile
+@@ -36,6 +36,11 @@ ccflags-y += -std=gnu11 -Wno-declaration-after-statement -O3 -fno-stack-protecto
+ # ---------------------------------------------------------------------------
+ ifeq ($(origin CONFIG_NOMOUNT),undefined)
+ obj-m += nomount.o
++# composite module (F4): nomount_main.c includes upstream's unrenamed
++# nomount.c - with the old 'nomount-objs := nm_gate.o imports_guard.o' the
++# kbuild composite rule links ONLY the listed objects and nomount.c was
++# silently dropped from nomount.ko.
++nomount-y := nomount_main.o nm_gate.o imports_guard.o
+ ccflags-y += -DWAYDROID_HOST_PORT=1
+ 
+ NM_MOUNT_H_DIR := $(if $(wildcard $(srctree)/fs/mount.h),$(srctree)/fs,$(NM_REAL_PATH)/compat)
+diff --git a/kernel/src/imports_guard.c b/kernel/src/imports_guard.c
+new file mode 100644
+index 0000000..3a603bf
+--- /dev/null
++++ b/kernel/src/imports_guard.c
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * imports_guard.c - unexported, kallsyms-only imports of the nomount
++ * WAYDROID_HOST_PORT build (lean v1: externs absolutized by the stack's
++ * modloader; PHASE2 design doc section 3.3).
++ *
++ * None of the symbols below appears in Module.symvers (extract section 14)
++ * although all four are present in kallsyms (extract section 15).  Plain
++ * `insmod nomount.ko` therefore fails on them BY CONSTRUCTION - the fail-
++ * closed loader requirement.  load-nomount pipes the module through the
++ * stack's absolutizing modloader (`<module | modloader -`), the same
++ * mechanism load-kernelsu.in uses for init_mm / task_work_add; the loader
++ * patches the relocations from live kallsyms at load time.
++ *
++ * This translation unit anchors the import contract for review (T0/T1): the
++ * declarations live in imports_guard.h, and the undefined symbols materialize
++ * in whichever translation unit references them (nm_gate.o - verify with
++ * `nm -A nomount.ko | grep -E 'find_task_by_vpid|init_nsproxy|put_mnt_ns|mnt_ns_release'`).
++ * nm_gate.c is the only consumer.
++ */
++#include "imports_guard.h"
+diff --git a/kernel/src/imports_guard.h b/kernel/src/imports_guard.h
+new file mode 100644
+index 0000000..5432c73
+--- /dev/null
++++ b/kernel/src/imports_guard.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * imports_guard.h - declarations of the unexported, kallsyms-only imports of
++ * the nomount WAYDROID_HOST_PORT build (lean v1: modloader-absolutized
++ * externs; PHASE2 design doc section 3.3).  See imports_guard.c for the
++ * loader contract and nomount_headers_735.txt sections 14/15 for the proof
++ * that these are kallsyms-present but not exported.
++ */
++#ifndef __NM_IMPORTS_GUARD_H
++#define __NM_IMPORTS_GUARD_H
++
++#include <linux/types.h>
++#include <linux/sched.h>
++#include <linux/nsproxy.h>
++#include <linux/mount.h>
++
++struct mnt_namespace;
++
++/* Host namespace capture: the initial nsproxy (unexported). */
++extern struct nsproxy init_nsproxy;
++
++/* Container registration: resolve the host pid to a task (unexported). */
++extern struct task_struct *find_task_by_vpid(pid_t nr);
++
++/* Namespace release helpers - exactly one of them is referenced (and only one
++ * becomes an undefined symbol in nomount.ko), picked by the BTF-derived
++ * refcount-field arm (compat/mnt_ns_fields.h):
++ *   put_mnt_ns()      - count/nscount lifetime models (5.11..6.x / <=5.10)
++ *   mnt_ns_release()  - 7.x passive-refcount model */
++extern void put_mnt_ns(struct mnt_namespace *ns);
++extern void mnt_ns_release(struct mnt_namespace *ns);
++
++#endif /* __NM_IMPORTS_GUARD_H */
+diff --git a/kernel/src/nm_gate.c b/kernel/src/nm_gate.c
+new file mode 100644
+index 0000000..5e57305
+--- /dev/null
++++ b/kernel/src/nm_gate.c
+@@ -0,0 +1,740 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * nm_gate.c - host capture, container registration and per-namespace verdict
++ * caching for the strict Waydroid gate (see nm_gate.h).  Adapted from
++ * susfs-lkm-x64's waydroid_gate.c (proven on this host stack); deltas are the
++ * nm_ naming, the nomount module parameters, and the lean import path:
++ * modloader-absolutized externs (imports_guard.c) instead of a runtime
++ * kallsyms resolver (PHASE2 design doc section 3.3).
++ *
++ * Called from nomount_init() right after register_key_type(): the init_nsproxy
++ * capture and the release-helper arm selection only need the absolutized
++ * externs to be alive, which the modloader guarantees before init runs, and
++ * every hook layer that arms after us can then trust nm_gate_target_current().
++ *
++ * find_task_by_vpid() is deliberately NOT exported to modules: like init_mm
++ * and task_work_add in the kernelsu-dkms stack it rides the absolutizing
++ * loader, which is already a hard requirement of this module.
++ */
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/moduleparam.h>
++#include <linux/string.h>
++#include <linux/spinlock.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/sched/task.h>
++#include <linux/nsproxy.h>
++#include <linux/pid.h>
++#include <linux/printk.h>
++#include <linux/atomic.h>
++#include <linux/refcount.h>
++#include <linux/workqueue.h>
++#include <linux/namei.h>
++
++#include "nomount.h"			/* nm_* log macros, NM_CMD_* enum */
++#include "imports_guard.h"
++#include "nm_gate.h"
++
++/* struct mnt_namespace + struct mount: the BTF-derived compat copy, or the
++ * build tree's own fs/mount.h when it ships one (the nomount Makefile picks,
++ * see the NM_MOUNT_H_DIR logic).  compat/mnt_ns_fields.h carries the
++ * per-kernel refcount FIELD name that gen-mount-compat.sh extracted from the
++ * same BTF, so the pin helpers below compile against 5.10 (nscount),
++ * 5.11..6.x (count) and the 7.x passive-refcount model alike. */
++#include "mount.h"
++#include "compat/mnt_ns_fields.h"
++
++struct mnt_namespace *nm_wd_host_mnt_ns;
++struct mnt_namespace *nm_wd_container_mnt_ns;
++bool nm_gate_enabled = true;
++
++module_param_named(nm_waydroid_gate, nm_gate_enabled, bool, 0644);
++MODULE_PARM_DESC(nm_waydroid_gate,
++		 "strict Waydroid gate (default on).  1 = fail-closed: nothing is a target until nm_waydroid_init_pid registers the container - this is ALSO the rollback/safe state.  0 = UNGATED upstream behavior: every hook applies to the whole host (systemd, Steam, Flatpak).  Debugging only - NEVER use 0 to disable nomount (PHASE2 design doc section 3.1)");
++
++/* ---- namespace pinning ---------------------------------------------------
++ *
++ * A cached POSITIVE verdict (and the registered container pointer) must keep
++ * its struct mnt_namespace alive for as long as it is cached: if the
++ * namespace died and its memory were recycled, a stale pointer match could
++ * gate a host namespace - the exact bug class this strict gate exists to
++ * prevent.  Pinning is therefore mandatory for positives; negative entries
++ * never dereference the pointer (identity compare only) and need no pin. */
++
++static void nm_wd_mnt_ns_pin(struct mnt_namespace *ns)
++{
++#if defined(NM_MNT_NS_HAS_PASSIVE)
++	refcount_inc(&ns->passive);
++#elif defined(NM_MNT_NS_HAS_COUNT)
++#ifdef NM_MNT_NS_FIELD_ATOMIC
++	atomic_inc(&ns->count); /* 5.10-era atomic_t count */
++#else
++	refcount_inc(&ns->count);
++#endif
++#elif defined(NM_MNT_NS_HAS_NSCOUNT)
++	atomic_inc(&ns->nscount);
++#else
++#error "compat/mnt_ns_fields.h defines no known mnt_namespace refcount field - regenerate with gen-mount-compat.sh"
++#endif
++}
++
++/* The proper drop path: mnt_ns_release() on the 7.x passive model,
++ * put_mnt_ns() for the count/nscount models.  Both are unexported and reach
++ * us as modloader-absolutized externs (imports_guard.c).
++ *
++ * The arm is a COMPILE-TIME selection, never a runtime fallback: this file
++ * is built with -fno-delete-null-pointer-checks (kernel default), so the
++ * compiler may not fold away the dead arm of "if (!fn) fn = put_mnt_ns;",
++ * and emitting BOTH assignments would leave put_mnt_ns as a second,
++ * never-absolutized undefined symbol in nomount.ko - the load then fails on
++ * a symbol this kernel (7.x passive model) does not even use.  Exactly one
++ * helper is referenced per build; if it cannot be absolutized, the load
++ * itself fails - and independently, nothing is pinned unless the helper
++ * pointer is set: a pin without a matching drop would leak the namespace
++ * forever, and a raw decrement could bypass the release path's cleanup. */
++static void (*nm_wd_ns_put_fn)(struct mnt_namespace *);
++
++static bool nm_wd_can_pin(void)
++{
++	return nm_wd_ns_put_fn != NULL;
++}
++
++static void nm_wd_mnt_ns_unpin(struct mnt_namespace *ns)
++{
++	/* Only ever called while nm_wd_ns_put_fn != NULL: entries/registrations
++	 * are pinned exclusively under nm_wd_can_pin(), and the pointer is
++	 * never cleared once set. */
++	if (WARN_ON_ONCE(!nm_wd_ns_put_fn))
++		return;
++	nm_wd_ns_put_fn(ns);
++}
++
++static int nm_wd_mnt_ns_put_resolved(void)
++{
++#if defined(NM_MNT_NS_HAS_PASSIVE)
++	/* 7.x passive model: mnt_ns_release() drops the passive ref. */
++	nm_wd_ns_put_fn = mnt_ns_release;
++#else
++	/* count (5.11..6.x) / nscount (<=5.10) models: put_mnt_ns(). */
++	nm_wd_ns_put_fn = put_mnt_ns;
++#endif
++	return nm_wd_ns_put_fn ? 0 : -ENOENT;
++}
++
++/* ---- deferred unpinning ---------------------------------------------------
++ *
++ * nm_wd_mnt_ns_unpin() calls mnt_ns_release()/put_mnt_ns(), which take
++ * sleeping locks on the release path - never callable under a spinlock, and
++ * the cache writers run inside VFS hooks (atomic context).  Unpins created
++ * by nm_wd_cache_insert() (eviction / verdict flip) are therefore queued
++ * under nm_wd_unpin_lock and drained by this worker in process context;
++ * schedule_work() runs only AFTER the producer released nm_wd_ns_lock.
++ * Registration/unregister/exit run in process context and unpin directly
++ * (their collected pointers never go through this queue). */
++#define NM_WD_UNPIN_QUEUE_SIZE	64
++static struct mnt_namespace *nm_wd_unpin_q[NM_WD_UNPIN_QUEUE_SIZE];
++static unsigned int nm_wd_unpin_q_len;
++static DEFINE_SPINLOCK(nm_wd_unpin_lock);
++
++static void nm_wd_unpin_worker(struct work_struct *work);
++
++static DECLARE_WORK(nm_wd_unpin_work, nm_wd_unpin_worker);
++
++/* Enqueue one unpin.  Returns true when queued; false when the queue is
++ * full - the caller then leaks one mnt_namespace reference, which is the
++ * SAFE failure direction (a leaked ref can only keep a namespace alive, it
++ * can never free/recycle a pointer that verdicts are compared against),
++ * and it is preferable to unpinning in atomic context.  The queue cannot
++ * fill in practice: the worker drains it whole on every run and producers
++ * add at most a handful of entries between runs. */
++static bool nm_wd_unpin_queue(struct mnt_namespace *ns)
++{
++	unsigned long flags;
++	bool ok = false;
++
++	if (!ns)
++		return false;
++	spin_lock_irqsave(&nm_wd_unpin_lock, flags);
++	if (likely(nm_wd_unpin_q_len < NM_WD_UNPIN_QUEUE_SIZE)) {
++		nm_wd_unpin_q[nm_wd_unpin_q_len++] = ns;
++		ok = true;
++	}
++	spin_unlock_irqrestore(&nm_wd_unpin_lock, flags);
++	return ok;
++}
++
++static void nm_wd_unpin_worker(struct work_struct *work)
++{
++	struct mnt_namespace *batch[NM_WD_UNPIN_QUEUE_SIZE];
++	unsigned long flags;
++	unsigned int n = 0, i;
++
++	(void)work;
++	spin_lock_irqsave(&nm_wd_unpin_lock, flags);
++	n = nm_wd_unpin_q_len;
++	if (n) {
++		memcpy(batch, nm_wd_unpin_q, n * sizeof(batch[0]));
++		nm_wd_unpin_q_len = 0;
++	}
++	spin_unlock_irqrestore(&nm_wd_unpin_lock, flags);
++
++	for (i = 0; i < n; i++)
++		nm_wd_mnt_ns_unpin(batch[i]);
++}
++
++/* ---- per-namespace verdict cache -----------------------------------------
++ *
++ * Direct-mapped with linear probing; entries are either pinned positives or
++ * unpinned negatives.  Readers are lock-free: a positive entry's namespace
++ * is pinned (its address cannot be recycled while cached), a negative entry
++ * is only ever pointer-compared, and the caller's own task holds a reference
++ * to the namespace it asks about, so a verdict read for a live namespace
++ * stays correct even while a concurrent flush evicts the entry.
++ *
++ * Locking/memory model: entry state changes happen under nm_wd_ns_lock; a
++ * pin is taken inline (refcount_inc is atomic), while every unpin is either
++ * collected for after the unlock (flush path) or queued for the worker
++ * (insert path) - the sleeping release helper never runs under the lock or
++ * in the hook's atomic context.  The ns pointer is published with
++ * smp_store_release and read with smp_load_acquire, so a reader that matches
++ * an entry also observes the verdict that was stored before publication. */
++
++#define NM_WD_NS_CACHE_SIZE	32
++#define NM_WD_NS_PROBE		4
++
++struct nm_wd_ns_ent {
++	struct mnt_namespace *ns; /* NULL = free */
++	bool verdict;
++};
++
++static struct nm_wd_ns_ent nm_wd_ns_ents[NM_WD_NS_CACHE_SIZE];
++static DEFINE_SPINLOCK(nm_wd_ns_lock);
++static unsigned int nm_wd_ns_evict_hint;
++
++static unsigned int nm_wd_ns_hash(const void *ns)
++{
++	return (unsigned int)(((unsigned long)ns >> 4) * 2654435761u) &
++	       (NM_WD_NS_CACHE_SIZE - 1);
++}
++
++static bool nm_wd_cache_lookup(struct mnt_namespace *ns, bool *verdict)
++{
++	unsigned int i, idx = nm_wd_ns_hash(ns);
++
++	for (i = 0; i < NM_WD_NS_PROBE; i++) {
++		struct nm_wd_ns_ent *e =
++			&nm_wd_ns_ents[(idx + i) & (NM_WD_NS_CACHE_SIZE - 1)];
++		struct mnt_namespace *e_ns = smp_load_acquire(&e->ns);
++
++		if (e_ns == ns) {
++			*verdict = READ_ONCE(e->verdict);
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Writers only (slow path + registration).  Pins happen inline; unpins are
++ * queued to the worker and the worker is kicked AFTER nm_wd_ns_lock is
++ * released, so the sleeping release helper never runs under the lock.  All
++ * state changes still serialize on nm_wd_ns_lock, so a flush can never race
++ * an insert into leaking or double-dropping a pin: every invalidation
++ * (evict / verdict flip / flush) drops its entry's pin exactly once. */
++static void nm_wd_cache_insert(struct mnt_namespace *ns, bool verdict)
++{
++	unsigned int i, idx = nm_wd_ns_hash(ns);
++	struct nm_wd_ns_ent *slot = NULL, *hit = NULL;
++	bool kick = false, leak = false;
++
++	if (verdict && !nm_wd_can_pin())
++		return; /* unpinned positives are unsafe: re-walk next time */
++
++	spin_lock(&nm_wd_ns_lock);
++
++	/* A positive verdict is only meaningful while a container stays
++	 * registered: re-check under the lock so a task that started its
++	 * ancestor walk BEFORE an unregister/exit cannot publish a stale
++	 * positive afterwards (nm_gate_exit relies on this - pass 2 and the
++	 * final memset then only ever see negatives). */
++	if (verdict && !READ_ONCE(nm_wd_container_mnt_ns))
++		verdict = false;
++
++	/* Locate an existing entry for @ns (verdict refresh) or a free slot in
++	 * the probe window - before taking the lock, the state cannot change
++	 * in a way the locked section below does not re-check. */
++	for (i = 0; i < NM_WD_NS_PROBE; i++) {
++		struct nm_wd_ns_ent *e =
++			&nm_wd_ns_ents[(idx + i) & (NM_WD_NS_CACHE_SIZE - 1)];
++
++		if (e->ns == ns) {
++			hit = e;
++			break;
++		}
++		if (!slot && !e->ns)
++			slot = e;
++	}
++	if (!hit && !slot) {
++		/* probe window full: round-robin evict one entry.  The
++		 * victim's pin is NOT dropped here (the release helper
++		 * sleeps): queue it for the worker instead, and invalidate
++		 * the pointer FIRST so concurrent readers stop matching this
++		 * entry before the verdict drops. */
++		slot = &nm_wd_ns_ents[nm_wd_ns_evict_hint];
++		nm_wd_ns_evict_hint = (nm_wd_ns_evict_hint + 1) & (NM_WD_NS_CACHE_SIZE - 1);
++		if (slot->ns && slot->verdict) {
++			if (nm_wd_unpin_queue(slot->ns))
++				kick = true;
++			else
++				leak = true; /* queue full: leak one ref (WARN below) */
++		}
++		WRITE_ONCE(slot->ns, NULL);
++		smp_wmb();
++		slot->verdict = false;
++	}
++
++	if (hit) {
++		/* A verdict flip only happens on re-registration races; keep
++		 * the pin count balanced with the stored verdict - the drop
++		 * is queued (release path sleeps), the take is an atomic
++		 * refcount increment and stays inline. */
++		if (verdict && !hit->verdict) {
++			nm_wd_mnt_ns_pin(ns);
++		} else if (!verdict && hit->verdict) {
++			if (nm_wd_unpin_queue(hit->ns))
++				kick = true;
++			else
++				leak = true; /* queue full: leak one ref (WARN below) */
++		}
++		WRITE_ONCE(hit->verdict, verdict);
++	} else {
++		if (verdict)
++			nm_wd_mnt_ns_pin(ns);
++		WRITE_ONCE(slot->verdict, verdict);
++		/* publish the pointer last: readers may see it immediately */
++		smp_store_release(&slot->ns, ns);
++	}
++	spin_unlock(&nm_wd_ns_lock);
++
++	/* outside the lock: kick the worker (idempotent while queued) */
++	if (leak)
++		WARN_ON_ONCE(1);
++	if (kick)
++		schedule_work(&nm_wd_unpin_work);
++}
++
++/* Flush every verdict.  Called with nm_wd_ns_lock held by process-context
++ * callers (register/unregister/exit).  Positive (pinned) pointers are
++ * COLLECTED into @collected and unpinned by the caller AFTER it releases
++ * the lock - nm_wd_mnt_ns_unpin() sleeps.  Per-entry order: invalidate the
++ * pointer first (acquire-paired readers stop matching this entry at once),
++ * then the barrier, then clear the verdict - the conservative direction: a
++ * reader that raced the flush can only miss (and re-walk) or keep an older
++ * verdict it already read; it can never see a stale TRUE after the flush
++ * completed, and negatives are pointer-compared only, so the deferred unpin
++ * is invisible to them. */
++static void nm_wd_cache_flush_collect_locked(struct mnt_namespace **collected,
++					     unsigned int max, unsigned int *ncol)
++{
++	unsigned int i;
++
++	for (i = 0; i < NM_WD_NS_CACHE_SIZE; i++) {
++		struct nm_wd_ns_ent *e = &nm_wd_ns_ents[i];
++
++		if (e->ns) {
++			if (e->verdict && *ncol < max)
++				collected[(*ncol)++] = e->ns;
++			WRITE_ONCE(e->ns, NULL);
++			smp_wmb();
++			e->verdict = false;
++		}
++	}
++	nm_wd_ns_evict_hint = 0;
++}
++
++/* ---- descendant resolution ------------------------------------------------ */
++
++/* Is any ancestor of @start in the registered container namespace?  Runs
++ * under one RCU section: tasks are RCU-freed, so the whole chain stays alive
++ * while we walk it, and task_lock() serializes against namespace switches.
++ * Atomic-context safe: RCU + spinlocks only, no dereference of the candidate
++ * namespace itself. */
++static bool nm_wd_task_has_container_ancestor(struct task_struct *start)
++{
++	struct task_struct *t = start;
++	struct mnt_namespace *container;
++	int i;
++
++	container = READ_ONCE(nm_wd_container_mnt_ns);
++	if (!container)
++		return false;
++
++	rcu_read_lock();
++	for (i = 0; i < 64 && t != &init_task; i++) {
++		struct task_struct *p;
++		struct nsproxy *pns;
++		bool hit = false;
++
++		p = rcu_dereference(t->real_parent);
++		if (!p || p == t)
++			break;
++		task_lock(p);
++		pns = p->nsproxy;
++		if (pns && pns->mnt_ns == container)
++			hit = true;
++		task_unlock(p);
++		if (hit) {
++			rcu_read_unlock();
++			return true;
++		}
++		t = p;
++	}
++	rcu_read_unlock();
++	return false;
++}
++
++bool nm_wd_ns_is_descendant(struct mnt_namespace *ns)
++{
++	bool verdict;
++
++	if (nm_wd_cache_lookup(ns, &verdict))
++		return verdict;
++
++	verdict = nm_wd_task_has_container_ancestor(current);
++	nm_wd_cache_insert(ns, verdict);
++	return verdict;
++}
++
++/* ---- container registration ------------------------------------------------ */
++
++static int nm_wd_register_container(struct task_struct *t)
++{
++	struct mnt_namespace *ns = NULL, *old;
++	struct mnt_namespace *collected[NM_WD_NS_CACHE_SIZE];
++	struct task_struct *top = t;
++	char comm[TASK_COMM_LEN];
++	pid_t top_pid;
++	bool is_host = false, no_pin = false;
++	unsigned int ncol = 0, j;
++	int i;
++
++	/* Climb while the parent lives in the SAME mount namespace: this lands
++	 * on the topmost task of that namespace (for Waydroid: the container's
++	 * /system/bin/init, whose parent lxc-start sits in the host
++	 * namespace).  A pid from a NESTED namespace stops at that namespace's
++	 * root and its namespace is rejected as not the container's main one -
++	 * register a pid from the container's MAIN namespace instead (any
++	 * process there works; the climb is a convenience so a random zygote
++	 * child is accepted too).
++	 *
++	 * The WHOLE climb runs under one RCU read-side critical section and
++	 * the reference on @top is taken with try_get_task_struct() while
++	 * still inside it: dropping RCU per iteration and re-taking it only
++	 * for the get_task_struct() left a window in which the topmost task
++	 * could be reaped before we referenced it - a use-after-free.  On
++	 * failure (task died mid-climb) return -ESRCH; @t itself stays
++	 * referenced by the caller, so the error message is safe. */
++	rcu_read_lock();
++	for (i = 0; i < 64; i++) {
++		struct task_struct *p;
++		struct mnt_namespace *p_ns = NULL, *t_ns = NULL;
++
++		p = rcu_dereference(top->real_parent);
++		if (!p || p == top || p == &init_task)
++			break;
++		task_lock(p);
++		if (p->nsproxy)
++			p_ns = p->nsproxy->mnt_ns;
++		task_unlock(p);
++		task_lock(top);
++		if (top->nsproxy)
++			t_ns = top->nsproxy->mnt_ns;
++		task_unlock(top);
++		if (!p_ns || !t_ns || p_ns != t_ns)
++			break;
++		top = p;
++	}
++	if (!tryget_task_struct(top)) {
++		rcu_read_unlock();
++		nm_err("gate: pid %d died while resolving the container namespace\n",
++		       task_pid_nr(t));
++		return -ESRCH;
++	}
++	rcu_read_unlock();
++
++	/* Everything below must happen while @top cannot exit out from under
++	 * us: the try_get_task_struct() above holds a reference for the whole
++	 * remainder of the function. */
++
++	task_lock(top);
++	if (top->nsproxy)
++		ns = top->nsproxy->mnt_ns;
++	memcpy(comm, top->comm, TASK_COMM_LEN);
++	top_pid = task_pid_nr(top);
++	/* Pin INSIDE the lock: @top's own nsproxy reference keeps the namespace
++	 * alive while we take ours, so the address can never be recycled
++	 * between the read and the pin (after the unlock the task could exit
++	 * and drop the last reference under us). */
++	if (ns) {
++		if (ns == READ_ONCE(nm_wd_host_mnt_ns)) {
++			is_host = true;
++			ns = NULL;
++		} else if (!nm_wd_can_pin()) {
++			/* cannot pin -> cannot safely register this pointer */
++			no_pin = true;
++			ns = NULL;
++		} else {
++			nm_wd_mnt_ns_pin(ns);
++		}
++	}
++	task_unlock(top);
++
++	if (is_host) {
++		nm_err("gate: pid %d (%s) lives in the HOST mount namespace - pass a pid from inside the Waydroid container (e.g. the Android init)\n",
++		       top_pid, comm);
++		put_task_struct(top);
++		return -EINVAL;
++	}
++	if (!ns) {
++		nm_err("gate: pid %d (%s): no pinnable mount namespace%s - registration refused (strict gate stays closed for everyone)\n",
++		       top_pid, comm,
++		       no_pin ? " (namespace release helper unresolved)" : "");
++		put_task_struct(top);
++		return -EINVAL;
++	}
++
++	if (top != t)
++		nm_info("gate: climbed pid %d to same-namespace root pid %d (%s)\n",
++			task_pid_nr(t), top_pid, comm);
++	put_task_struct(top);
++
++	spin_lock(&nm_wd_ns_lock);
++	old = READ_ONCE(nm_wd_container_mnt_ns);
++	WRITE_ONCE(nm_wd_container_mnt_ns, ns);
++	nm_wd_cache_flush_collect_locked(collected, ARRAY_SIZE(collected), &ncol);
++	spin_unlock(&nm_wd_ns_lock);
++
++	/* unpins AFTER the unlock, in process context (sysfs parameter write):
++	 * mnt_ns_release()/put_mnt_ns() may sleep.  @old is the previous
++	 * registration's pin; the collected entries are the flushed verdicts'
++	 * pins - both were taken by us, so each gets exactly one drop. */
++	if (old)
++		nm_wd_mnt_ns_unpin(old);
++	for (j = 0; j < ncol; j++)
++		nm_wd_mnt_ns_unpin(collected[j]);
++
++	nm_info("gate: container mnt_ns %px registered from pid %d (%s) - nomount applies to this namespace and its descendants ONLY\n",
++		(void *)ns, top_pid, comm);
++	return 0;
++}
++
++static void nm_wd_unregister_container(void)
++{
++	struct mnt_namespace *old;
++	struct mnt_namespace *collected[NM_WD_NS_CACHE_SIZE];
++	unsigned int ncol = 0, j;
++
++	spin_lock(&nm_wd_ns_lock);
++	old = READ_ONCE(nm_wd_container_mnt_ns);
++	WRITE_ONCE(nm_wd_container_mnt_ns, NULL);
++	nm_wd_cache_flush_collect_locked(collected, ARRAY_SIZE(collected), &ncol);
++	spin_unlock(&nm_wd_ns_lock);
++
++	/* unpins AFTER the unlock - process context, release path may sleep */
++	if (old) {
++		nm_wd_mnt_ns_unpin(old);
++		nm_info("gate: container mnt_ns unregistered - strict gate now answers false for everyone\n");
++	}
++	for (j = 0; j < ncol; j++)
++		nm_wd_mnt_ns_unpin(collected[j]);
++}
++
++int nm_gate_set_container_pid(int pid)
++{
++	struct task_struct *t;
++	int ret;
++
++	if (pid <= 0) {
++		nm_wd_unregister_container();
++		return 0;
++	}
++
++	rcu_read_lock();
++	t = find_task_by_vpid(pid);
++	if (t)
++		get_task_struct(t);
++	rcu_read_unlock();
++	if (!t) {
++		nm_err("gate: no task with pid %d (in the writer's pid namespace)\n", pid);
++		return -ESRCH;
++	}
++
++	ret = nm_wd_register_container(t);
++	put_task_struct(t);
++	return ret;
++}
++
++/* ---- control-plane admission policy (PHASE2 design doc section 3.2) --------
++ *
++ * Per-command gating so that host-side lifecycle management and
++ * pre-registration probes keep working while every state-mutating command
++ * stays container-only:
++ *   - read-only inventory (version/list/uids/isolated-state): any
++ *     capable(CAP_SYS_ADMIN) caller - `nm version` is the metamodule probe
++ *     AND test T4 runs before registration; the host load-nomount also
++ *     probes post-load.  Read-only, cannot install anything.
++ *   - quiesce/teardown (clear-all/del-all): host root - unload-nomount drains
++ *     rules/uids from the HOST; these commands can only remove state.
++ *   - install-class (add_rule/add_uid/block_isolated_uids): strictly
++ *     container-gated.  Registration itself is NOT a keyring command: it is
++ *     the nm_waydroid_init_pid sysfs parameter, writable only from the host. */
++bool nm_cmd_needs_container_gate(u32 cmd)
++{
++	switch (cmd) {
++	case NM_CMD_GET_VERSION:
++	case NM_CMD_GET_LIST:
++	case NM_CMD_GET_UIDS:
++	case NM_CMD_GET_ISOLATED_STATE:
++	case NM_CMD_CLEAR_ALL:
++	case NM_CMD_CLEAR_RULES:
++	case NM_CMD_CLEAR_UIDS:
++	case NM_CMD_DEL_RULE:
++	case NM_CMD_DEL_UID:
++		return false;
++	default:
++		return true; /* NM_CMD_ADD_RULE / ADD_UID / BLOCK_ISOLATED_UIDS */
++	}
++}
++
++/* ---- module parameter plumbing ---------------------------------------------
++ *
++ * nm_waydroid_init_pid: writable at runtime (systemd unit, nm-host, manual
++ * echo).  A value parsed BEFORE the module finished initializing (insmod-time)
++ * cannot be processed yet - the absolutized externs are alive at init, but the
++ * container task may not exist yet - so an early write is staged and applied by
++ * nm_gate_init() (which also covers insmod-time parameters). */
++static bool nm_gate_ready;
++static int nm_pending_pid = -1;
++static int nm_init_pid_value;
++
++static int nm_init_pid_set(const char *val, const struct kernel_param *kp)
++{
++	int pid, ret;
++
++	ret = kstrtoint(val, 0, &pid);
++	if (ret)
++		return ret;
++
++	nm_init_pid_value = pid; /* visible through .get */
++
++	if (!READ_ONCE(nm_gate_ready)) {
++		WRITE_ONCE(nm_pending_pid, pid);
++		return 0;
++	}
++	return nm_gate_set_container_pid(pid);
++}
++
++static const struct kernel_param_ops nm_init_pid_ops = {
++	.set = nm_init_pid_set,
++	.get = param_get_int,
++};
++
++module_param_cb(nm_waydroid_init_pid, &nm_init_pid_ops, &nm_init_pid_value, 0644);
++MODULE_PARM_DESC(nm_waydroid_init_pid,
++		 "host pid of a process in the Waydroid container's MAIN mount namespace (e.g. the Android init): registers it as the ONLY namespace tree nomount applies to; <= 0 unregisters (rollback step: -1)");
++
++/* ---- init / exit ------------------------------------------------------------- */
++
++int nm_gate_init(void)
++{
++	struct nsproxy *inp;
++	int ret;
++
++	if (!nm_gate_enabled) {
++		nm_warn("gate: disabled by module parameter - nomount applies to EVERY process on this host (debug only; this is NOT a safe state)\n");
++		return 0;
++	}
++
++	ret = nm_wd_mnt_ns_put_resolved();
++	if (ret)
++		nm_warn("gate: could not bind the namespace release helper - the container cannot be registered and the strict gate answers false for everyone; fix kallsyms absolutizing or pass nm_waydroid_gate=1 with no registration\n");
++
++	/* Preferred source: the real init_nsproxy (unexported,
++	 * modloader-absolutized - see imports_guard.c). */
++	inp = &init_nsproxy;
++	if (inp && inp->mnt_ns) {
++		nm_wd_host_mnt_ns = inp->mnt_ns;
++		nm_info("gate: init_nsproxy.mnt_ns = %px\n", (void *)nm_wd_host_mnt_ns);
++	}
++
++	/* Fallback and cross-check: the loader's own namespace. */
++	if (!current->nsproxy || !current->nsproxy->mnt_ns) {
++		nm_warn("gate: loader has no mount namespace?!\n");
++	} else if (!nm_wd_host_mnt_ns) {
++		nm_wd_host_mnt_ns = current->nsproxy->mnt_ns;
++		nm_info("gate: using loader mnt_ns %px as host namespace\n",
++			(void *)nm_wd_host_mnt_ns);
++	} else if (nm_wd_host_mnt_ns != current->nsproxy->mnt_ns) {
++		nm_warn("gate: loader runs in a non-initial mount namespace (%px != %px) - gate stays on init_nsproxy\n",
++			(void *)current->nsproxy->mnt_ns, (void *)nm_wd_host_mnt_ns);
++	}
++
++	if (!nm_wd_host_mnt_ns) {
++		/* Nothing captured: with the strict gate this means "no target
++		 * at all", which is safe, but nothing will work either - say so
++		 * loudly instead of silently failing open. */
++		nm_err("gate: could not capture the host mount namespace - the strict gate now answers false for everyone\n");
++		return 0;
++	}
++
++	nm_info("gate: STRICT mode - nothing is a target until a Waydroid container pid is registered via nm_waydroid_init_pid; host, systemd, Flatpak (bwrap) and Steam (pressure-vessel) namespaces are never targets\n");
++
++	/* Apply an insmod-time nm_waydroid_init_pid= now that we can pin. */
++	if (READ_ONCE(nm_pending_pid) > 0) {
++		int pid = nm_pending_pid;
++
++		WRITE_ONCE(nm_pending_pid, -1);
++		nm_gate_set_container_pid(pid);
++	}
++
++	WRITE_ONCE(nm_gate_ready, true);
++	return 0;
++}
++
++void nm_gate_exit(void)
++{
++	/* Force the strict path even for a debug run with nm_waydroid_gate=0:
++	 * with the gate enabled and the container pointer about to be NULL,
++	 * every hook - in flight or new - answers "not a target" and neither
++	 * reads nor grows the cache while we drain.  (The value is cosmetic
++	 * after exit; the parameter is dead once the module unloads.) */
++	WRITE_ONCE(nm_gate_enabled, true);
++
++	/* pass 1: drop the registration pin, flush all verdicts */
++	nm_wd_unregister_container();
++	/* hooks that saw the old container pointer must finish; inserts they
++	 * raced into the cache land before pass 2 */
++	synchronize_rcu();
++	/* drain unpins deferred by racing inserts/evictions */
++	flush_work(&nm_wd_unpin_work);
++
++	/* pass 2: a hook racing pass 1 may have inserted a POSITIVE verdict
++	 * (with a pin) after the first flush; collect and drop those too. */
++	nm_wd_unregister_container();
++	flush_work(&nm_wd_unpin_work);
++
++	/* Final hardening before the memset: let every hook section that was
++	 * still in flight during pass 2 drain.  With the container pointer
++	 * NULL, nm_wd_cache_insert() downgrades verdicts to negative, so
++	 * nothing after this point can hold a pin - the zeroing below touches
++	 * negative entries only. */
++	synchronize_rcu();
++	flush_work(&nm_wd_unpin_work);
++
++	spin_lock(&nm_wd_ns_lock);
++	memset(nm_wd_ns_ents, 0, sizeof(nm_wd_ns_ents));
++	nm_wd_ns_evict_hint = 0;
++	spin_unlock(&nm_wd_ns_lock);
++	WRITE_ONCE(nm_gate_ready, false);
++}
+diff --git a/kernel/src/nm_gate.h b/kernel/src/nm_gate.h
+new file mode 100644
+index 0000000..4451bf0
+--- /dev/null
++++ b/kernel/src/nm_gate.h
+@@ -0,0 +1,126 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * nm_gate.h - strict, centrally registered Waydroid-container gate for the
++ * nomount WAYDROID_HOST_PORT build (adapted from susfs-lkm-x64's
++ * waydroid_gate.h; PHASE2 design doc section 3).
++ *
++ * Host reality (asus, ROG Ally X deckify): the desktop runs dozens of Flatpaks
++ * plus Steam/Gamescope, and bwrap/pressure-vessel spawn non-initial mount
++ * namespaces at any time.  "mnt_ns != init_nsproxy.mnt_ns" would drag all of
++ * them into nomount, so the gate is tied to the REGISTERED Waydroid container
++ * namespace instead:
++ *
++ *   - nm_wd_host_mnt_ns: the host's initial namespace, captured once at load
++ *     (init_nsproxy via modloader-absolutized externs, the loader's own ns as
++ *     the fallback).  Everything in it is a hard non-target.
++ *
++ *   - nm_wd_container_mnt_ns: THE Waydroid container namespace, pinned
++ *     (refcounted) and registered from user space by writing the host pid of
++ *     any process of the container's MAIN namespace to the module parameter
++ *     "nm_waydroid_init_pid" (e.g. the Android init).  While nothing is
++ *     registered the gate answers FALSE for everyone: strict isolation,
++ *     nomount does nothing until the operator says where the container lives.
++ *
++ *   - descendants: processes that cloned a nested mount namespace INSIDE the
++ *     container (KernelSU's per-app umount namespaces do exactly that) are
++ *     recognized by walking the ancestor chain looking for a task in the
++ *     registered namespace; the per-namespace verdict is cached (positive
++ *     entries pinned) so the hot path stays a handful of compares.  Unknown
++ *     host-side namespaces (bwrap, pressure-vessel, systemd PrivateMounts)
++ *     walk once, resolve false and are negatively cached.
++ *
++ * Fail-closed policy: if the container namespace cannot be captured or pinned,
++ * the registered pointer stays NULL and NOTHING is a target.  This is
++ * deliberate: on this machine the cost of accidentally gating a host process
++ * (games losing mount views, Steam breaking) outweighs nomount silently not
++ * applying inside the container, which dmesg states loudly either way.
++ *
++ * PARAMETER SEMANTICS (normative - do not invert; PHASE2 section 3.1):
++ *   nm_waydroid_gate=1 (default) is the STRICT fail-closed mode and the
++ *   rollback/safe state.  nm_waydroid_gate=0 is the UNGATED upstream behavior
++ *   - every hook applies to the whole host - and exists only as a debugging
++ *   aid.  Never use 0 to "disable" nomount: disable is gate=1 + pid=-1.
++ *
++ * Context: nm_gate_target_current() is called from VFS hot paths (iop/fop/dop
++ * callbacks), i.e. atomic contexts; it dereferences nothing that can sleep and
++ * the slow path is RCU + spinlocks only.
++ */
++#ifndef __NM_WAYDROID_GATE_H
++#define __NM_WAYDROID_GATE_H
++
++#include <linux/types.h>
++#include <linux/sched.h>
++#include <linux/nsproxy.h>
++
++struct mnt_namespace;
++
++/* The host's (initial) mount namespace, captured once in nm_gate_init().
++ * NULL while the gate is disabled. */
++extern struct mnt_namespace *nm_wd_host_mnt_ns;
++
++/* The registered Waydroid container namespace (pinned so the pointer can never
++ * be recycled while registered).  NULL until user space registers it via the
++ * nm_waydroid_init_pid module parameter - and while it is NULL the strict
++ * gate treats EVERY process as a non-target. */
++extern struct mnt_namespace *nm_wd_container_mnt_ns;
++
++/* Module parameter "nm_waydroid_gate" (default true).  When false the gate
++ * short-circuits to "target" for everyone: upstream, UNGATED behavior -
++ * debugging only, never a rollback state (see section 3.1 of the design doc). */
++extern bool nm_gate_enabled;
++
++/* Slow path for a mount namespace that is neither the host's nor the
++ * registered container's: cached verdict, or a one-shot ancestor walk.
++ * Never dereferences @ns (pointer identity only); safe in atomic context. */
++bool nm_wd_ns_is_descendant(struct mnt_namespace *ns);
++
++/* Register (pid > 0, any process of the container's MAIN mount namespace; the
++ * setter climbs same-namespace ancestors to its topmost task) or unregister
++ * (pid <= 0) the container namespace.  Returns 0 or -ERRNO; exposed through
++ * the writable nm_waydroid_init_pid module parameter so the error reaches
++ * whoever wrote to /sys/module/nomount/parameters/. */
++int nm_gate_set_container_pid(int pid);
++
++int nm_gate_init(void);
++void nm_gate_exit(void);
++
++/* The data-plane question: may THIS task see nomount effects?
++ * Gate false = host / foreign namespace / nothing registered: every hijacked
++ * entry point must behave exactly as if nomount were absent (PHASE2 3.2). */
++static inline bool nm_gate_target_current(void)
++{
++	struct nsproxy *ns;
++	struct mnt_namespace *m;
++
++	if (!nm_gate_enabled)
++		return true; /* nm_waydroid_gate=0: ungated upstream behavior (debug only) */
++
++	ns = current->nsproxy;
++	if (!ns || !ns->mnt_ns)
++		return false; /* kernel threads and half-born tasks */
++
++	m = ns->mnt_ns;
++	if (m == nm_wd_host_mnt_ns)
++		return false; /* host proper; systemd, Steam, Flatpak, ... */
++	if (!READ_ONCE(nm_wd_container_mnt_ns))
++		return false; /* strict: nothing registered yet */
++	if (m == READ_ONCE(nm_wd_container_mnt_ns))
++		return true; /* the container's main namespace */
++
++	/* Neither host nor container: a nested clone.  Inside the container
++	 * (zygote children with private mounts) this resolves true; a
++	 * bwrap/pressure-vessel/PrivateMounts namespace on the host resolves
++	 * false.  Both verdicts are cached per namespace pointer. */
++	return nm_wd_ns_is_descendant(m);
++}
++
++/* The control-plane question (nm_process_payload admission policy, PHASE2
++ * 3.2): does this keyring command require the caller to be inside the
++ * registered container?  Read-only inventory and quiesce/teardown commands
++ * stay gate-independent (host root must always be able to probe `nm version`
++ * pre-registration and to drain rules/uids for unload); install-class
++ * commands (ADD_RULE - which covers the CLI's `nm module load` batches -
++ * ADD_UID, BLOCK_ISOLATED_UIDS) are strictly container-gated. */
++bool nm_cmd_needs_container_gate(u32 cmd);
++
++#endif /* __NM_WAYDROID_GATE_H */
+diff --git a/kernel/src/nomount.c b/kernel/src/nomount.c
+index 7811b7c..ed8512a 100644
+--- a/kernel/src/nomount.c
++++ b/kernel/src/nomount.c
+@@ -7,6 +7,10 @@
+ #include <linux/module.h>
+ #include "nomount.h"
+ 
++#ifdef WAYDROID_HOST_PORT
++#include "nm_gate.h"			/* strict Waydroid gate (PHASE2 design doc section 3) */
++#endif
++
+ /*** Helpers ***/
+ 
+ static bool nm_block_isolated_uids = false;
+@@ -443,17 +447,24 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
+     struct nm_dir_ops *nm_iop = NULL;
+     struct dentry *res, *target;
+     bool found = false, has_leaf = false;
++#ifdef WAYDROID_HOST_PORT
++    bool nm_target = nm_gate_target_current();
++#else
++    bool nm_target = true;
++#endif
+ 
+     rcu_read_lock();
+     orig_iop = rcu_dereference(dir->i_op);
+     if (likely((nm_iop = nm_get_nm_iop(orig_iop)))) {
+         orig_iop = nm_iop->orig_iop;
+-        struct nm_dir_node *dir_node = rcu_dereference(nm_iop->dir_node);
+-        struct nm_leaf *leaf = nm_find_leaf_in_dir(dir_node, dentry->d_name.name, dentry->d_name.len);
+-        has_leaf = leaf != NULL;
+-        if (has_leaf) {
+-            uid_t fsuid = current_fsuid().val;
+-            if (likely(!nm_is_uid_blocked(fsuid))) found = nm_resolve_rule_from_leaf(leaf, fsuid, &rule_info);
++        if (nm_target) {
++            struct nm_dir_node *dir_node = rcu_dereference(nm_iop->dir_node);
++            struct nm_leaf *leaf = nm_find_leaf_in_dir(dir_node, dentry->d_name.name, dentry->d_name.len);
++            has_leaf = leaf != NULL;
++            if (has_leaf) {
++                uid_t fsuid = current_fsuid().val;
++                if (likely(!nm_is_uid_blocked(fsuid))) found = nm_resolve_rule_from_leaf(leaf, fsuid, &rule_info);
++            }
+         }
+     }
+     rcu_read_unlock();
+@@ -510,11 +521,17 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
+     struct nm_dir_ops *nm_fop;
+     int res;
+ 
++#ifdef WAYDROID_HOST_PORT
++    bool nm_target = nm_gate_target_current();
++#else
++    bool nm_target = true;
++#endif
++
+     rcu_read_lock();
+     orig_fop = rcu_dereference(file->f_op);
+     if ((nm_fop = nm_get_nm_fop(orig_fop))) {
+         orig_fop = nm_fop->orig_fop;
+-        if ((d = rcu_dereference(nm_fop->dir_node)) && rcu_access_pointer(d->children) && (READ_ONCE(d->readdir_count) || nm_is_virtual_pos(ctx->pos)) && atomic_inc_not_zero(&d->refs))
++        if (nm_target && (d = rcu_dereference(nm_fop->dir_node)) && rcu_access_pointer(d->children) && (READ_ONCE(d->readdir_count) || nm_is_virtual_pos(ctx->pos)) && atomic_inc_not_zero(&d->refs))
+             dir_node = d;
+     }
+     rcu_read_unlock();
+@@ -543,8 +560,13 @@ static int nm_hijacked_unlink(struct inode *dir, struct dentry *dentry)
+     orig_iop = smp_load_acquire(&dir->i_op);
+     if ((nm_iop = nm_get_nm_iop(orig_iop)))
+         orig_iop = nm_iop->orig_iop;
++#ifdef WAYDROID_HOST_PORT
++    if (unlikely(!nm_iop || !nm_inode_is_virtual(inode) || nm_is_uid_blocked(fsuid) || !nm_gate_target_current()))
++        goto do_real_unlink; /* host callers: plain unlink, never the rule-deletion path (PHASE2 section 3.2) */
++#else
+     if (unlikely(!nm_iop || !nm_inode_is_virtual(inode) || nm_is_uid_blocked(fsuid)))
+         goto do_real_unlink;
++#endif
+ 
+     if (!mutex_trylock(&nm_mutex)) return -EBUSY;
+     dir_node = rcu_dereference_protected(nm_iop->dir_node, lockdep_is_held(&nm_mutex));
+@@ -664,6 +686,10 @@ static int nm_open(struct inode *inode, struct file *file)
+     struct file *real_file;
+ 
+     if (unlikely(!info)) return -ENODEV;
++#ifdef WAYDROID_HOST_PORT
++    if (!nm_gate_target_current())
++        return -ENOENT; /* host callers: the redirected file does not exist for them (PHASE2 section 3.2) */
++#endif
+     if (unlikely(!info->r_path.dentry)) {
+         file->private_data = NULL;
+         return 0;
+@@ -822,6 +848,10 @@ static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
+     struct inode *r_inode;
+ 
+     if (unlikely(!info)) return -EIO;
++#ifdef WAYDROID_HOST_PORT
++    if (!nm_gate_target_current())
++        return 0; /* host callers: virtual xattrs are invisible (PHASE2 section 3.2) */
++#endif
+     if (!info->r_path.dentry) return 0;
+ 
+     r_inode = d_backing_inode(info->r_path.dentry);
+@@ -843,6 +873,10 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
+     int res = 0;
+ 
+     if (unlikely(!info)) return -EIO;
++#ifdef WAYDROID_HOST_PORT
++    if (!nm_gate_target_current())
++        return -ENOENT; /* host callers: virtual inodes are invisible - stat'ing the backing file would leak its metadata (PHASE2 section 3.2; consistent with nm_open/nm_setattr/nm_get_link) */
++#endif
+     if (unlikely(!info->r_path.dentry))
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+         generic_fillattr(IDMAP_CALL request_mask, v_inode, stat);
+@@ -873,6 +907,10 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
+     int err;
+ 
+     if (unlikely(!info)) return -EIO;
++#ifdef WAYDROID_HOST_PORT
++    if (!nm_gate_target_current())
++        return -ENOENT; /* host callers: virtual inodes are invisible (PHASE2 section 3.2) */
++#endif
+     if (!info->r_path.dentry) return 0;
+ 
+     r_inode = d_backing_inode(info->r_path.dentry);
+@@ -896,6 +934,10 @@ static const char *nm_get_link(struct dentry *dentry, struct inode *inode, struc
+     struct inode *real_inode;
+     struct dentry *target_dentry;
+     if (unlikely(!info || !info->r_path.dentry)) return ERR_PTR(-ECHILD);
++#ifdef WAYDROID_HOST_PORT
++    if (!nm_gate_target_current())
++        return ERR_PTR(-ENOENT); /* host callers: virtual symlinks are invisible (PHASE2 section 3.2) */
++#endif
+ 
+     real_inode = d_backing_inode(info->r_path.dentry);
+     target_dentry = dentry ? info->r_path.dentry : NULL;
+@@ -912,6 +954,10 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
+     struct file *real_file = file->private_data;
+ 
+     if (unlikely(!info)) return -ENODEV;
++#ifdef WAYDROID_HOST_PORT
++    if (!nm_gate_target_current())
++        return -ENOTDIR; /* host callers: virtual dirs do not exist (PHASE2 section 3.2) */
++#endif
+     return nm_iterate_view(file, ctx, real_file ? real_file->f_op : NULL, info->dir_node, false, info->opaque);
+ }
+ 
+@@ -927,6 +973,11 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
+     if (unlikely(!info))
+         goto negative_dentry;
+ 
++#ifdef WAYDROID_HOST_PORT
++    if (!nm_gate_target_current())
++        return ERR_PTR(-ENOENT); /* host callers: virtual dirs do not exist (PHASE2 section 3.2) */
++#endif
++
+     uid_blocked = nm_is_uid_blocked((fsuid = current_fsuid().val));
+     rcu_read_lock();
+     struct nm_leaf *leaf = nm_find_leaf_in_dir(READ_ONCE(info->dir_node), dentry->d_name.name, dentry->d_name.len);
+@@ -992,6 +1043,10 @@ static int nm_xattr_get(const struct xattr_handler *handler, struct dentry *dent
+     if (nm_inode_is_virtual(inode)) {
+         struct nm_inode_info *info = inode->i_private;
+         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
++#ifdef WAYDROID_HOST_PORT
++        if (!nm_gate_target_current())
++            return -ENODATA; /* host callers: virtual xattrs are invisible (PHASE2 section 3.2) */
++#endif
+         return __vfs_getxattr(info->r_path.dentry, d_inode(info->r_path.dentry), xattr_full_name(handler, name), buffer, size FLAGS_VAL);
+     }
+ 
+@@ -1006,6 +1061,10 @@ static int nm_xattr__get(const struct xattr_handler *handler, struct dentry *den
+     if (nm_inode_is_virtual(inode)) {
+         struct nm_inode_info *info = inode->i_private;
+         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
++#ifdef WAYDROID_HOST_PORT
++        if (!nm_gate_target_current())
++            return -ENODATA; /* host callers: virtual xattrs are invisible (PHASE2 section 3.2) */
++#endif
+         return __vfs_getxattr(info->r_path.dentry, d_inode(info->r_path.dentry), xattr_full_name(handler, name), buffer, size);
+     }
+ 
+@@ -1024,6 +1083,10 @@ static int nm_xattr_set(const struct xattr_handler *handler, IDMAP_ARG struct de
+         const char *full_name;
+ 
+         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
++#ifdef WAYDROID_HOST_PORT
++        if (!nm_gate_target_current())
++            return -EPERM; /* host callers must not mutate backing xattrs (PHASE2 section 3.2) */
++#endif
+         if (sb_rdonly(d_backing_inode(info->r_path.dentry)->i_sb)) return -EROFS;
+         full_name = xattr_full_name(handler, name);
+         if (buffer)
+@@ -1072,6 +1135,37 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr
+     if ((flags & LOOKUP_RENAME_TARGET) && inode && nm_inode_is_virtual(inode))
+         return (flags & LOOKUP_RCU) ? -ECHILD : -EPERM;
+ 
++#ifdef WAYDROID_HOST_PORT
++    if (!nm_gate_target_current()) {
++        const struct dentry_operations *host_orig_dops;
++
++        /* Host side: behave exactly as if nomount were absent (PHASE2 design
++         * doc section 3.2).  dcache is namespace-independent - a host walker
++         * can reach container-materialized dentries through CACHED pathwalk
++         * without ever calling ->lookup, so revalidate is the chokepoint:
++         *  - virtual / nm_dops-injected dentries: force a full re-lookup
++         *    (drop; -ECHILD in RCU mode) so the host re-resolves through the
++         *    passthrough lookup and gets the real file;
++         *  - dentries carrying the parent's fake_dops: validate against the
++         *    saved original dentry_operations (stock semantics).
++         * Returning 1 here would let a host cached-lookup USE a virtual
++         * dentry - a content leak; corrected from the draft design table. */
++        if ((inode && nm_inode_is_virtual(inode)) ||
++            READ_ONCE(dentry->d_op) == &nm_dops)
++            return nm_drop_dentry(dentry, flags, weak);
++        /* F8: fetch the ORIGINAL dops under RCU before delegating - the
++         * parent's i_op / nm_dir_ops can be swapped concurrently by
++         * container-side rule churn, and the previous inline
++         * smp_load_acquire() walked that chain with no RCU protection.
++         * Delegation itself stays OUTSIDE the section (matches the tail
++         * path below). */
++        rcu_read_lock();
++        host_orig_dops = nm_get_orig_dops(nm_get_nm_iop(rcu_dereference(parent_inode->i_op)));
++        rcu_read_unlock();
++        return nm_call_orig_revalidate(host_orig_dops, parent_inode, name, dentry, flags);
++    }
++#endif
++
+     rcu_read_lock();
+     const struct inode_operations *parent_iop = rcu_dereference(parent_inode->i_op);
+     if (parent_iop == &nm_dir_iops) {
+@@ -2153,12 +2247,66 @@ static void nm_clear_state(int clear_flags)
+ #define NM_LIST_SKIP_BITS 20
+ #define NM_LIST_IDX_MASK ((1U << NM_LIST_SKIP_BITS) - 1U)
+ 
++#ifdef WAYDROID_HOST_PORT
++/* Per-command admission (PHASE2 design doc section 3.2): install-class
++ * commands from outside the registered container are refused loudly;
++ * read-only inventory and quiesce/teardown stay gate-independent. */
++static bool nm_cmd_gate_admission(u32 cmd)
++{
++    if (!nm_cmd_needs_container_gate(cmd))
++        return true;
++    if (nm_gate_target_current())
++        return true;
++
++    nm_warn("gate: refused install-class cmd %u from non-container caller (pid %d, comm %s)\n",
++            cmd, current->pid, current->comm);
++    return false;
++}
++
++/* Module refcount drain (PHASE2 design doc section 4.3): module_exit() is
++ * void and CANNOT refuse an unload; delete_module() checks the refcount
++ * BEFORE exit runs.  The module pins itself while live state exists, so
++ * rmmod is refused with -EBUSY until user space drained rules/uids.
++ * Accounting: every mutating command takes one reference at entry; at exit
++ * nm_pin_update_locked() decides whether that reference becomes THE state
++ * pin (state went live, none held yet), is dropped (state live, pin held),
++ * or releases both itself and a now-stale pin (state quiesced). */
++static bool nm_pin_held;
++
++static bool nm_state_live_locked(void)
++{
++    return !hash_empty(nm_leaves_ht) || rcu_access_pointer(nm_uids) ||
++           READ_ONCE(nm_block_isolated_uids);
++}
++
++static void nm_pin_update_locked(void)
++{
++    bool live = nm_state_live_locked();
++
++    if (live && !nm_pin_held) {
++        /* keep this command's reference as the state pin */
++        nm_pin_held = true;
++        return;
++    }
++    /* drop the command's own reference */
++    module_put(THIS_MODULE);
++    if (!live && nm_pin_held) {
++        /* the pin's reference is no longer backed by live state */
++        nm_pin_held = false;
++        module_put(THIS_MODULE);
++    }
++}
++#endif
++
+ static int nm_process_payload(unsigned long user_addr)
+ {
+     struct nm_payload *payload;
+     struct page *page;
+     unsigned long pg_off = offset_in_page(user_addr);
+     char *buf_ptr, *buf_end;
++#ifdef WAYDROID_HOST_PORT
++    bool nm_cmd_took_ref = false;
++#endif
+ 
+     BUILD_BUG_ON(NM_LEAF_HT_BITS + NM_LIST_SKIP_BITS > 32);
+ 
+@@ -2173,6 +2321,35 @@ static int nm_process_payload(unsigned long user_addr)
+ 
+     payload->status = 0;
+ 
++#ifdef WAYDROID_HOST_PORT
++    /* Per-command admission (PHASE2 design doc section 3.2). */
++    if (!nm_cmd_gate_admission(payload->cmd)) {
++        payload->status = -EPERM;
++        goto nm_out_put_page;
++    }
++
++    /* Mutating commands pin the module for their duration (PHASE2 4.3); a
++     * dying module refuses new state with -ENODEV. */
++    switch (payload->cmd) {
++    case NM_CMD_ADD_RULE:
++    case NM_CMD_ADD_UID:
++    case NM_CMD_DEL_RULE:
++    case NM_CMD_DEL_UID:
++    case NM_CMD_CLEAR_ALL:
++    case NM_CMD_CLEAR_RULES:
++    case NM_CMD_CLEAR_UIDS:
++    case NM_CMD_BLOCK_ISOLATED_UIDS:
++        nm_cmd_took_ref = true;
++        break;
++    default:
++        break;
++    }
++    if (nm_cmd_took_ref && !try_module_get(THIS_MODULE)) {
++        payload->status = -ENODEV;
++        goto nm_out_put_page;
++    }
++#endif
++
+     switch (payload->cmd) {
+         case NM_CMD_GET_VERSION:
+             memcpy(payload->buffer, NOMOUNT_VERSION, (payload->data_size = strlen(NOMOUNT_VERSION)));
+@@ -2256,6 +2433,17 @@ static int nm_process_payload(unsigned long user_addr)
+         case NM_CMD_CLEAR_RULES:
+             nm_clear_state((payload->cmd == NM_CMD_CLEAR_ALL) ? (NM_CLEAR_UIDS | NM_CLEAR_RULES) :
+                            (payload->cmd == NM_CMD_CLEAR_UIDS) ? NM_CLEAR_UIDS : NM_CLEAR_RULES);
++#ifdef WAYDROID_HOST_PORT
++            /* F10 (PHASE2 4.3): nm_state_live_locked() - the module's
++             * rmmod-blocking self-pin condition - counts
++             * nm_block_isolated_uids as live state.  The FULL drain
++             * (unload-nomount's `nm clear all`) must therefore reset the
++             * flag too: upstream CLEAR_ALL left it set, the pin stayed
++             * held and rmmod failed with -EBUSY.  CLEAR_RULES/CLEAR_UIDS
++             * remain partial quiesces and keep the flag. */
++            if (payload->cmd == NM_CMD_CLEAR_ALL)
++                WRITE_ONCE(nm_block_isolated_uids, false);
++#endif
+             break;
+ 
+         case NM_CMD_GET_LIST: {
+@@ -2331,6 +2519,14 @@ static int nm_process_payload(unsigned long user_addr)
+         }
+     }
+ 
++#ifdef WAYDROID_HOST_PORT
++    if (nm_cmd_took_ref) {
++        mutex_lock(&nm_mutex);
++        nm_pin_update_locked();
++        mutex_unlock(&nm_mutex);
++    }
++nm_out_put_page:
++#endif
+     kunmap(page);
+     set_page_dirty_lock(page);
+     put_page(page);
+@@ -2361,19 +2557,41 @@ static struct key_type nm_key_type = {
+ static int __init nomount_init(void)
+ {
+     int ret = register_key_type(&nm_key_type);
+-    if (ret)
++    if (ret) {
+         nm_err("Failed to register key type (err: %d)\n", ret);
+-    else
+-        nm_info("Loaded successfully\n");
++        return ret;
++    }
++#ifdef WAYDROID_HOST_PORT
++    /* Strict Waydroid gate: capture the host namespace and arm the STRICT
++     * fail-closed mode (nothing is a target until nm_waydroid_init_pid
++     * registers the container).  On failure the key type is rolled back. */
++    ret = nm_gate_init();
++    if (ret) {
++        unregister_key_type(&nm_key_type);
++        return ret;
++    }
++#endif
++    nm_info("Loaded successfully\n");
+     return ret;
+ }
+ 
+ static void __exit nomount_exit(void)
+ {
++#ifdef WAYDROID_HOST_PORT
++    /* Gate teardown FIRST (PHASE2 design doc section 4.3): from here every
++     * data-plane hook answers passthrough for everyone; the container ns is
++     * unpinned and the verdict cache flushed before op tables are restored. */
++    nm_gate_exit();
++#endif
+     unregister_key_type(&nm_key_type);
+     nm_clear_state(NM_CLEAR_UIDS | NM_CLEAR_RULES | NM_CLEAR_EXIT);
+     flush_work(&nm_reclaim_work);
+     rcu_barrier();
++#ifdef WAYDROID_HOST_PORT
++    /* Reader-drain beyond rcu_barrier(): pre-restore walkers in flight must
++     * observe the restored tables before the code is freed (PHASE2 4.3). */
++    synchronize_rcu();
++#endif
+     nm_info("Unloaded successfully\n");
+ }
+ 
+diff --git a/kernel/src/nomount_main.c b/kernel/src/nomount_main.c
+new file mode 100644
+index 0000000..652ec30
+--- /dev/null
++++ b/kernel/src/nomount_main.c
+@@ -0,0 +1,2 @@
++// SPDX-License-Identifier: GPL-2.0
++#include "nomount.c"
+-- 
+2.47.3
+
