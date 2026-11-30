@@ -1,0 +1,873 @@
+From 22bbc6380158c7fbed42ebd4eefd79d146cb4718 Mon Sep 17 00:00:00 2001
+From: port <port@local>
+Date: Mon, 30 Nov 2026 16:44:29 +0000
+Subject: [PATCH] module+packaging: host-side LKM probe, DKMS layout, Arch
+ packaging (0004, r2)
+
+- module/: remove container-side insmod paths (load_ko AND customize.sh's
+  lkmloader staging / try_load_ko / load_ko_for_kernel / injection branch
+  tree); ensure_lkm_loaded() and customize.sh become read-only 'nm version'
+  probes (works pre-registration, per-command admission policy); degrade
+  messages name the host services
+- dkms/: dkms.conf (BUILT_MODULE_LOCATION=kernel/src so dkms finds the built
+  nomount.ko; DEST_MODULE_LOCATION=/updates/dkms; two-stage PRE_BUILD) +
+  stack-convention Makefile with toolchain autodetect
+- packaging/arch/: PKGBUILD (pkgrel=2), 00-nomount.conf softdep, load-nomount
+  (modinfo -n locate + zstd decompress-before-pipe + fail-closed susfs check),
+  unload-nomount (gate unregister -> FULL state drain via `nm clear all`:
+  rules + uid exceptions + nm_block_isolated_uids -> rmmod, no force unload),
+  nm-host (regns-auto via lxc-info -P /var/lib/waydroid/lxc host pid), load/gate-reg systemd units;
+  gate-reg unit synced to the live-validated layout (BindsTo/WantedBy=
+  waydroid-container, Before=waydroid-kernelsu-boot, ExecStop=unregns) and
+  hardened for late Android sessions (StartLimitIntervalSec=0,
+  Restart=on-failure, RestartSec=5)
+- userspace/Makefile: host CLI build (nomount-nm; /usr/bin/nm is binutils)
+---
+ dkms/Makefile                                 |  56 +++++
+ dkms/dkms.conf                                |  29 +++
+ module/common.sh                              |  41 ++--
+ module/customize.sh                           | 211 +-----------------
+ module/metamount.sh                           |   2 +-
+ module/post-fs-data.sh                        |   2 +-
+ packaging/arch/00-nomount.conf                |  11 +
+ packaging/arch/PKGBUILD                       |  97 ++++++++
+ packaging/arch/load-nomount                   |  67 ++++++
+ packaging/arch/nm-host                        |  53 +++++
+ packaging/arch/unload-nomount                 |  45 ++++
+ .../arch/waydroid-nomount-gate-reg.service    |  36 +++
+ packaging/arch/waydroid-nomount-load.service  |  21 ++
+ userspace/Makefile                            |  20 ++
+ 14 files changed, 462 insertions(+), 229 deletions(-)
+ create mode 100644 dkms/Makefile
+ create mode 100644 dkms/dkms.conf
+ create mode 100644 packaging/arch/00-nomount.conf
+ create mode 100644 packaging/arch/PKGBUILD
+ create mode 100755 packaging/arch/load-nomount
+ create mode 100755 packaging/arch/nm-host
+ create mode 100755 packaging/arch/unload-nomount
+ create mode 100644 packaging/arch/waydroid-nomount-gate-reg.service
+ create mode 100644 packaging/arch/waydroid-nomount-load.service
+ create mode 100644 userspace/Makefile
+
+diff --git a/dkms/Makefile b/dkms/Makefile
+new file mode 100644
+index 0000000..8dc8caa
+--- /dev/null
++++ b/dkms/Makefile
+@@ -0,0 +1,56 @@
++# SPDX-License-Identifier: GPL-2.0
++# nomount-dkms build wrapper - stack convention (susfs-lkm-x64/dkms/Makefile):
++# toolchain autodetect from the target kernel's auto.conf; CachyOS kernels are
++# clang-built, so Kbuild goes down the LLVM=1 path.
++#
++# IBT note (CONFIG_X86_KERNEL_IBT=y): -fcf-protection comes from the kernel's
++# own KBUILD_CFLAGS and is never overridden - every hijacked callback needs
++# its endbr64 (PHASE2 design doc section 4.4, verified post-build in T1).
++KDIR ?= /lib/modules/$(KVERSION)/build
++AUTOCONF := $(KDIR)/include/config/auto.conf
++
++TOOLCHAIN ?= auto
++ifeq ($(TOOLCHAIN),auto)
++  ifneq ($(wildcard $(AUTOCONF)),)
++    NM_CC_IS_CLANG := $(shell sed -n 's/^CONFIG_CC_IS_CLANG=y$$/y/p' $(AUTOCONF))
++    NM_LD_IS_LLD := $(shell sed -n 's/^CONFIG_LD_IS_LLD=y$$/y/p' $(AUTOCONF))
++    ifeq ($(NM_CC_IS_CLANG),y)
++      ifeq ($(NM_LD_IS_LLD),y)
++        TOOLCHAIN := llvm
++      else
++        TOOLCHAIN := clang
++      endif
++    else
++      TOOLCHAIN := gcc
++    endif
++  else
++    TOOLCHAIN := gcc
++  endif
++endif
++
++NM_TOOLCHAIN_ARGS :=
++ifeq ($(TOOLCHAIN),gcc)
++  NM_TOOLCHAIN_ARGS :=
++else ifeq ($(TOOLCHAIN),clang)
++  NM_TOOLCHAIN_ARGS := CC=clang
++else ifeq ($(TOOLCHAIN),llvm)
++  NM_TOOLCHAIN_ARGS := LLVM=1
++else
++  $(error unknown TOOLCHAIN '$(TOOLCHAIN)' - use auto, gcc, clang or llvm)
++endif
++
++all: prepare
++	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel/src $(NM_TOOLCHAIN_ARGS) KBUILD_MODPOST_WARN=1 modules
++
++# Compat generators (idempotent; dkms.conf PRE_BUILD runs them too):
++# regenerates compat/mount.h + compat/mnt_ns_fields.h from BTF and
++# compat/nm-compat.h from the header/config verification probes, both
++# stamped with the target kernel release.
++prepare:
++	sh $(CURDIR)/kernel/src/compat/gen-mount-compat.sh "$(KVERSION)" "$(KDIR)"
++	sh $(CURDIR)/kernel/src/compat/gen-nm-compat.sh "$(KVERSION)" "$(KDIR)"
++
++clean:
++	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel/src $(NM_TOOLCHAIN_ARGS) clean
++
++.PHONY: all prepare clean
+diff --git a/dkms/dkms.conf b/dkms/dkms.conf
+new file mode 100644
+index 0000000..4a95c74
+--- /dev/null
++++ b/dkms/dkms.conf
+@@ -0,0 +1,29 @@
++PACKAGE_NAME="nomount"
++PACKAGE_VERSION="@PKGVER@"
++
++BUILT_MODULE_NAME[0]="nomount"
++# The Kbuild tree is kernel/src/ (dkms/Makefile runs `make -C KDIR
++# M=$(CURDIR)/kernel/src modules`), so the freshly built nomount.ko lands
++# THERE - without BUILT_MODULE_LOCATION dkms looks in the dkms.conf directory
++# root and the install step fails with "nomount.ko not found" (blocking fix,
++# PHASE2 design doc section 4.2).
++BUILT_MODULE_LOCATION[0]="kernel/src"
++
++# Arch/CachyOS reality (nomount_headers_735.txt section 17 +
++# CONFIG_MODULE_COMPRESS_ZSTD=y): dkms >= 3.x installs compressed modules
++# under /usr/lib/modules/%v/updates/dkms/ regardless of this setting (the
++# susfs dkms.conf still says "/extra" and lands in updates/dkms too).  The
++# value is kept accurate anyway; load-nomount locates the module via
++# `modinfo -n nomount` and decompresses .ko.zst before piping into the
++# modloader - nothing hardcodes a path (PHASE2 design doc section 4.2).
++DEST_MODULE_LOCATION[0]="/updates/dkms"
++
++AUTOINSTALL="yes"
++
++# PRE_BUILD order matters: the BTF-derived mnt_namespace/mount compat copy
++# first (fs/mount.h does NOT ship in CachyOS headers packages), then the
++# symbol/prototype verification probes - both hard-fail the build on any
++# unverifiable assumption instead of guessing (PHASE2 sections 2.4/2.5/8).
++PRE_BUILD="kernel/src/compat/gen-mount-compat.sh ${kernelver} ${kernel_source_dir} && kernel/src/compat/gen-nm-compat.sh ${kernelver} ${kernel_source_dir}"
++MAKE[0]="env KVERSION=${kernelver} make KDIR=${kernel_source_dir}"
++CLEAN[0]="env KVERSION=${kernelver} make KDIR=${kernel_source_dir} clean"
+diff --git a/module/common.sh b/module/common.sh
+index 1578fa3..50bafa0 100644
+--- a/module/common.sh
++++ b/module/common.sh
+@@ -25,25 +25,13 @@ disable_module() {
+     rm -f "$BOOT_SEMAPHORE"
+ }
+ 
+-load_ko() {
+-    local root_cmd=""
+-    if command -v ksud >/dev/null 2>&1 && ksud -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then root_cmd="ksud"
+-    elif command -v apd >/dev/null 2>&1 && apd -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then root_cmd="apd"; fi
+-
+-    if [ -n "$root_cmd" ]; then
+-        if try "$root_cmd" insmod "$1" && "$LOADER" version >/dev/null 2>&1; then
+-            return 0
+-        fi
+-        klogwarn "$root_cmd path failed, falling back to lkmloader"
+-        rmmod nomount 2>/dev/null
+-    fi
+-
+-    if ! { try "$MODDIR/lkm/lkmloader" "$1" && "$LOADER" version >/dev/null 2>&1; }; then
+-        klogerr "lkmloader failed; LKM not loaded"
+-        return 1
+-    fi
+-    return 0
+-}
++# WAYDROID_HOST_PORT (PHASE2 design doc section 5.1): the LKM is a HOST-side
++# DKMS module - nomount.ko is loaded by waydroid-nomount-load.service through
++# the stack's absolutizing modloader.  The container must never insmod
++# anything: upstream's load_ko() (ksud/apd/lkmloader insmod paths) is
++# deliberately removed.  Availability is checked with the read-only
++# `nm version` keyring probe, which works even BEFORE the host gate
++# registration (per-command admission policy, section 3.2).
+ 
+ _lock_acquire() {
+     local n=0
+@@ -92,20 +80,19 @@ ensure_lkm_loaded() {
+         return 1
+     fi
+ 
++    # WAYDROID_HOST_PORT: probe only - never insmod.  The host DKMS module
++    # answers through the keyring IPC channel; if it is absent the boot
++    # degrades via disable_module() and ksud resumes its own mounting
++    # (metamodule contract, PHASE2 design doc section 5).
+     if "$LOADER" version >/dev/null 2>&1; then
++        klog "host nomount LKM reachable (version probe ok)."
+         _lock_release
+         return 0
+     fi
+ 
+-    klog "Loading LKM..."
+-    if ! load_ko "$MODDIR/lkm/nomount.ko"; then
+-        klogerr "LKM load failed."
+-        _lock_release
+-        return 1
+-    fi
+-    klog "LKM loaded and initialized correctly."
++    klogerr "host nomount LKM not reachable - check waydroid-nomount-load.service / waydroid-nomount-gate-reg.service on the host (dmesg | grep 'nomount: gate')."
+     _lock_release
+-    return 0
++    return 1
+ }
+ 
+ dump_all_rules_logcat() {
+diff --git a/module/customize.sh b/module/customize.sh
+index 6e0403e..c4fdb87 100644
+--- a/module/customize.sh
++++ b/module/customize.sh
+@@ -27,166 +27,20 @@ if [ ! -f "$MODPATH/bin/nm-$ARCH_BIN" ]; then
+ fi
+ mv "$MODPATH/bin/nm-$ARCH_BIN" "$MODPATH/bin/nm"
+ set_perm "$MODPATH/bin/nm" 0 0 0755
++rm -rf "$MODPATH"/bin/nm-*
+ 
+-mv "$MODPATH/bin/lkmloader-$ARCH_BIN" "$MODPATH/lkm/lkmloader"
+-set_perm "$MODPATH/lkm/lkmloader" 0 0 0755
+-rm -rf "$MODPATH"/bin/nm-* "$MODPATH"/bin/lkmloader-*
++# WAYDROID_HOST_PORT (PHASE2 design doc section 5.1): upstream's container-side
++# insmod helpers (try_load_ko / load_ko_for_kernel) are deliberately removed -
++# the LKM is a HOST-side DKMS module (waydroid-nomount-load.service) and the
++# container must never insmod anything.
+ 
+-try_load_ko() {
+-  local output
+-  local root_cmd=""
+-
+-  if command -v ksud >/dev/null 2>&1 && ksud -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then
+-    root_cmd="ksud"
+-  elif command -v apd >/dev/null 2>&1 && apd -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then
+-    root_cmd="apd"
+-  fi
+-
+-  if [ -n "$root_cmd" ]; then
+-    if output=$("$root_cmd" insmod "$1" 2>&1) && "$MODPATH/bin/nm" version >/dev/null 2>&1; then
+-      return 0
+-    fi
+-    if echo "$output" | grep -qi "File exists"; then
+-      return 0
+-    fi
+-    ui_print "  [!] $root_cmd insmod failed: $output"
+-  fi
+-
+-  if output=$("$MODPATH/lkm/lkmloader" "$1" 2>&1) && "$MODPATH/bin/nm" version >/dev/null 2>&1; then
+-    return 0
+-  fi
+-
+-  if echo "$output" | grep -qi "File exists"; then
+-    return 0
+-  fi
+-
+-  ui_print "  [!] lkmloader failed: $output"
+-  return 1
+-}
+-
+-load_ko_for_kernel() {
+-  local kver="$1" akver="$2" arch_sfx="$3"
+-  local exact="$MODPATH/lkm/nomount-${akver}-${kver}${arch_sfx}.ko"
+-  local mod
+-  local found=0
+-
+-  if [ -n "$akver" ] && [ -f "$exact" ]; then
+-    found=1
+-    ui_print "  [*] Trying: ${exact##*/}"
+-    if try_load_ko "$exact"; then
+-      mv "$exact" "$MODPATH/lkm/nomount.ko"
+-      return 0
+-    fi
+-  fi
+-
+-  for mod in "$MODPATH"/lkm/nomount*-${kver}${arch_sfx}.ko; do
+-    [ -f "$mod" ] || continue
+-    [ "$mod" = "$exact" ] && continue
+-    found=1
+-    ui_print "  [*] Trying fallback: ${mod##*/}"
+-    if try_load_ko "$mod"; then
+-      mv "$mod" "$MODPATH/lkm/nomount.ko"
+-      return 0
+-    fi
+-  done
+-
+-  [ "$found" = 0 ] && return 2
+-  return 1
+-}
+-
+-OLD_MODPATH="/data/adb/modules/nomount"
+-KVER=$(uname -r | cut -d'.' -f1,2)
+-AKVER=$(uname -r | grep -oE 'android[0-9]+')
+-ARCH_SFX=""
+-[ "$ARCH_BIN" = "x86_64" ] && ARCH_SFX="-x86_64"
+-
+-if [ -n "$AKVER" ]; then
+-  ui_print "- Detected Kernel: $KVER ($AKVER branch)"
+-else
+-  ui_print "- Detected Kernel: $KVER (Custom/Unknown branch)"
+-fi
+-
+-API_RESPONDS=false
+-LKM_RUNNING=false
+-BUILTIN=false
+-STAGED_FOR_REBOOT=false
+-LOADED_FRESH=false
+-
+-ui_print "- Checking kernel support via internal API..."
++# WAYDROID_HOST_PORT: installation only verifies reachability of the kernel
++# API with the read-only `nm version` probe, which works even BEFORE the host
++# gate registration (per-command admission policy, PHASE2 design doc 3.2).
+ if "$MODPATH/bin/nm" version >/dev/null 2>&1; then
+-  API_RESPONDS=true
+-elif [ -x "$OLD_MODPATH/bin/nm" ] && "$OLD_MODPATH/bin/nm" version >/dev/null 2>&1; then
+-  API_RESPONDS=true
+-fi
+-
+-if [ "$API_RESPONDS" = true ]; then
+-  if grep -q '^nomount ' /proc/modules; then
+-    LKM_RUNNING=true
+-  else
+-    BUILTIN=true
+-  fi
+-fi
+-
+-if [ "$BUILTIN" = true ]; then
+-  ui_print "  [OK] NoMount is built into the kernel."
+-  rm -rf "$MODPATH/lkm"
+-
+-elif [ "$LKM_RUNNING" = true ]; then
+-  ui_print "  [*] Active LKM detected."
+-  ui_print "  [*] Verifying new driver (no unload)..."
+-
+-  load_ko_for_kernel "$KVER" "$AKVER" "$ARCH_SFX"
+-  KO_RC=$?
+-
+-  if [ "$KO_RC" = 0 ]; then
+-    STAGED_FOR_REBOOT=true
+-    ui_print "  [+] New driver verified and staged for the next reboot."
+-  elif [ "$KO_RC" = 2 ]; then
+-    ui_print "  [*] No new KO shipped; keeping the running driver as is."
+-  else
+-    ui_print "  [!] New driver failed verification; keeping the running one."
+-    if [ -f "$OLD_MODPATH/lkm/nomount.ko" ]; then
+-      mkdir -p "$MODPATH/lkm"
+-      cp "$OLD_MODPATH/lkm/nomount.ko" "$MODPATH/lkm/nomount.ko"
+-      cp "$OLD_MODPATH/bin/nm" "$MODPATH/bin/nm" 2>/dev/null && set_perm "$MODPATH/bin/nm" 0 0 0755
+-    fi
+-  fi
+-
+-  rm -f "$MODPATH"/lkm/nomount-*.ko
+-
++  ui_print "  [OK] host nomount LKM reachable."
+ else
+-  ui_print "  [*] Built-in support not found. Attempting LKM injection..."
+-
+-  if load_ko_for_kernel "$KVER" "$AKVER" "$ARCH_SFX"; then
+-    LOADED_FRESH=true
+-  fi
+-
+-  if [ "$LOADED_FRESH" = false ] && [ -f "$OLD_MODPATH/lkm/nomount.ko" ]; then
+-    ui_print "  [!] New driver failed; restoring previous working LKM..."
+-    mkdir -p "$MODPATH/lkm"
+-    cp "$OLD_MODPATH/lkm/nomount.ko" "$MODPATH/lkm/nomount.ko"
+-    cp "$OLD_MODPATH/bin/nm" "$MODPATH/bin/nm" 2>/dev/null && set_perm "$MODPATH/bin/nm" 0 0 0755
+-    if try_load_ko "$MODPATH/lkm/nomount.ko"; then
+-      LOADED_FRESH=true
+-    fi
+-  fi
+-
+-  rm -f "$MODPATH"/lkm/nomount-*.ko
+-
+-  if [ "$LOADED_FRESH" = false ]; then
+-    ui_print " "
+-    ui_print "***************************************************"
+-    ui_print "* [!] WARNING: KERNEL DRIVER NOT DETECTED         *"
+-    ui_print "***************************************************"
+-    ui_print "* NoMount Internal API missing/unresponsive and   *"
+-    ui_print "* no compatible loadable kernel module was found. *"
+-    ui_print "*                                                 *"
+-    ui_print "* This module will NOT FUNCTION until you flash   *"
+-    ui_print "* a Kernel compiled with CONFIG_NOMOUNT=y         *"
+-    ui_print "***************************************************"
+-    ui_print " "
+-    abort "! Kernel module not detected"
+-  fi
++  abort "! host nomount LKM not reachable - check waydroid-nomount-load.service / waydroid-nomount-gate-reg.service on the host (dmesg | grep 'nomount: gate')"
+ fi
+ 
+ NM_REQUIRED_VER=22
+@@ -194,50 +48,7 @@ NM_CURRENT_VER=$("$MODPATH/bin/nm" version 2>/dev/null | head -1 | grep -oE '^[0
+ NM_CURRENT_VER=${NM_CURRENT_VER:-0}
+ 
+ if [ "$NM_CURRENT_VER" -lt "$NM_REQUIRED_VER" ]; then
+-  if [ "$BUILTIN" = true ]; then
+-    ui_print " "
+-    ui_print "***************************************************"
+-    ui_print "* [!] BUILT-IN DRIVER TOO OLD                     *"
+-    ui_print "***************************************************"
+-    ui_print "* Built-in driver: v${NM_CURRENT_VER}             *"
+-    ui_print "* Required:        v${NM_REQUIRED_VER}            *"
+-    ui_print "*                                                 *"
+-    ui_print "* This kernel has an older NoMount built into it. *"
+-    ui_print "* Flash a kernel with v${NM_REQUIRED_VER}+, or    *"
+-    ui_print "* downgrade to NoMount v2.1.x.                    *"
+-    ui_print "***************************************************"
+-    ui_print " "
+-    abort "! Built-in driver v${NM_CURRENT_VER} incompatible (v${NM_REQUIRED_VER} required)"
+-  elif [ "$STAGED_FOR_REBOOT" = true ]; then
+-    ui_print "  [!] Current driver: v${NM_CURRENT_VER}; this module requires v${NM_REQUIRED_VER}+"
+-    ui_print "  [!] A v${NM_REQUIRED_VER} driver is staged for the next boot."
+-    ui_print "  [!] Do NOT use 'nm rule' or 'nm uid' until you reboot:"
+-    ui_print "      the v${NM_REQUIRED_VER} CLI cannot talk to the v${NM_CURRENT_VER} driver."
+-  else
+-    ui_print " "
+-    ui_print "***************************************************"
+-    ui_print "* [!] KERNEL DRIVER TOO OLD                       *"
+-    ui_print "***************************************************"
+-    ui_print "* Current driver: v${NM_CURRENT_VER}              *"
+-    ui_print "* Required:       v${NM_REQUIRED_VER} as minimum  *"
+-    ui_print "*                                                 *"
+-    ui_print "* No compatible driver update is available for    *"
+-    ui_print "* this kernel. Update your kernel first, then     *"
+-    ui_print "* reinstall this module. If you cannot update    *"
+-    ui_print "* the kernel, downgrade to NoMount v2.1.x.        *"
+-    ui_print "***************************************************"
+-    ui_print " "
+-    abort "! Kernel driver v${NM_CURRENT_VER} incompatible (v${NM_REQUIRED_VER} required)"
+-  fi
+-fi
+-
+-if [ "$STAGED_FOR_REBOOT" = true ]; then
+-  ui_print "  [OK] Update staged. Reboot to activate the new driver."
+-  if [ "$NM_CURRENT_VER" -ge "$NM_REQUIRED_VER" ]; then
+-    ui_print "       The current driver keeps working until then."
+-  fi
+-else
+-  ui_print "  [OK] System is ready for injection."
++  abort "! Kernel driver v${NM_CURRENT_VER} incompatible (v${NM_REQUIRED_VER} required)"
+ fi
+ 
+ NOMOUNT_DATA="/data/adb/nomount"
+diff --git a/module/metamount.sh b/module/metamount.sh
+index 0518fe1..8ff800f 100644
+--- a/module/metamount.sh
++++ b/module/metamount.sh
+@@ -15,7 +15,7 @@ if ! bootloop_check; then
+ fi
+ 
+ if ! ensure_lkm_loaded; then
+-    disable_module "❌ Kernel not patched or module failed to load"
++    disable_module "nomount host LKM not loaded - check waydroid-nomount-load.service / waydroid-nomount-gate-reg.service on the host"
+     exit 1
+ fi
+ 
+diff --git a/module/post-fs-data.sh b/module/post-fs-data.sh
+index b2072e1..88b2245 100644
+--- a/module/post-fs-data.sh
++++ b/module/post-fs-data.sh
+@@ -13,7 +13,7 @@ if ! bootloop_check; then
+ fi
+ 
+ if ! ensure_lkm_loaded; then
+-    disable_module "❌ Kernel not patched or module failed to load"
++    disable_module "nomount host LKM not loaded - check waydroid-nomount-load.service / waydroid-nomount-gate-reg.service on the host"
+     exit 1
+ fi
+ 
+diff --git a/packaging/arch/00-nomount.conf b/packaging/arch/00-nomount.conf
+new file mode 100644
+index 0000000..0a6b93a
+--- /dev/null
++++ b/packaging/arch/00-nomount.conf
+@@ -0,0 +1,11 @@
++# /usr/lib/modprobe.d/00-nomount.conf
++#
++# nomount's gate consumes modloader-absolutized kallsyms-only imports
++# (init_nsproxy, find_task_by_vpid, put_mnt_ns/mnt_ns_release) and its VFS
++# hijacks must only run under a fully armed stack:
++#   kernelsu -> susfs_guard_lkm -> nomount (unload: reverse order).
++softdep nomount pre: susfs_guard_lkm
++# Restated for clarity; already shipped by susfs-lkm-x64 (existing repos stay
++# untouched - PHASE2 design doc section 4.2).
++softdep susfs_guard_lkm pre: kernelsu
++alias nomount nomount
+diff --git a/packaging/arch/PKGBUILD b/packaging/arch/PKGBUILD
+new file mode 100644
+index 0000000..41e3078
+--- /dev/null
++++ b/packaging/arch/PKGBUILD
+@@ -0,0 +1,97 @@
++# shellcheck shell=bash
++# nomount-dkms - NoMount VFS path redirection LKM, Waydroid-gated DKMS port
++# for the PGK stack (host: CachyOS x86_64, kernelsu-dkms + susfs-lkm-x64).
++#
++# Zero /var/lib/waydroid changes, zero pacman hooks (unlike kernelsu-dkms'
++# 95-kernelsu-waydroid.hook): this package must never touch the Waydroid
++# state tree (PHASE2 design doc section 6.3).
++_pkg=nomount
++_upstream_repo=nomount
++pkgname=${_pkg}-dkms
++pkgver=2.3.1+0+g6849f00
++pkgrel=2
++pkgdesc="NoMount VFS path redirection LKM (Waydroid-gated DKMS port for the PGK stack)"
++arch=('x86_64')
++url="https://github.com/maxsteeel/nomount"
++license=('GPL-2.0-only')
++depends=('dkms')
++makedepends=('git' 'gcc' 'clang' 'lld')
++optdepends=(
++        'kernelsu-dkms: KernelSU root for the Waydroid container'
++        'susfs-lkm-x64-dkms: required in practice - gate ordering and the modloader anchor precede nomount'
++        'waydroid: container the gate registers'
++        'lxc: lxc-info -P /var/lib/waydroid/lxc used by nm-host regns-auto'
++        'zstd: decompress .ko.zst for the modloader pipe'
++        'pahole: generate compat/mount.h from kernel BTF during DKMS build'
++        'bpftool: alternative BTF extraction via bpftool'
++)
++options=('!strip' '!emptydirs')
++provides=('nomount')
++conflicts=('nomount')
++
++source=(
++        "${_upstream_repo}::git+${url}#commit=6849f00"
++        '0002-waydroid-host-port.patch'
++        '0003-nm-gate.patch'
++        '0004-waydroid-module-and-packaging.patch'
++)
++sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
++
++pkgver() {
++        cd "$srcdir/${_upstream_repo}"
++        printf "%s+%s+%sg%s" "2.3.1" "$(git rev-list --count HEAD)" "+" "$(git rev-parse --short=7 HEAD)"
++}
++
++prepare() {
++        cd "$srcdir/${_upstream_repo}"
++        patch -Np1 --forward <"$srcdir/0002-waydroid-host-port.patch"
++        patch -Np1 --forward <"$srcdir/0003-nm-gate.patch"
++        patch -Np1 --forward <"$srcdir/0004-waydroid-module-and-packaging.patch"
++}
++
++build() {
++        local _repo_root
++        _repo_root="$(realpath "$startdir/../..")"
++
++        # host CLI (installed as nomount-nm; /usr/bin/nm belongs to binutils).
++        # The Android-side binary ships prebuilt in the metamodule ZIP.
++        make -C "$srcdir/${_upstream_repo}/userspace" CC=gcc CFLAGS="-O2 -Wall -Wextra -std=gnu11"
++}
++
++package() {
++        local _repo_root
++        _repo_root="$(realpath "$startdir/../..")"
++        local src="$srcdir/${_upstream_repo}"
++        local dest="$pkgdir/usr/src/${_pkg}-${pkgver}"
++
++        install -d "$dest" \
++                "$pkgdir/usr/lib/modprobe.d" \
++                "$pkgdir/usr/lib/systemd/system" \
++                "$pkgdir/usr/bin" \
++                "$pkgdir/usr/share/licenses/${pkgname}"
++
++        # DKMS source tree (patched kernel module + compat generators + wrappers)
++        cp -r "$src/kernel" "$dest/kernel"
++        install -m644 "$_repo_root/dkms/dkms.conf" "$dest/dkms.conf"
++        install -m644 "$_repo_root/dkms/Makefile" "$dest/Makefile"
++        sed -e "s/@PKGVER@/${pkgver}/g" -i "$dest/dkms.conf"
++
++        # host tooling
++        install -m755 "$_repo_root/packaging/arch/load-nomount" \
++                "$_repo_root/packaging/arch/unload-nomount" \
++                "$_repo_root/packaging/arch/nm-host" \
++                "$pkgdir/usr/bin/"
++        install -m644 "$_repo_root/packaging/arch/00-nomount.conf" \
++                "$pkgdir/usr/lib/modprobe.d/00-nomount.conf"
++        install -m644 "$_repo_root/packaging/arch/waydroid-nomount-load.service" \
++                "$_repo_root/packaging/arch/waydroid-nomount-gate-reg.service" \
++                "$pkgdir/usr/lib/systemd/system/"
++
++        # host CLI
++        install -m755 "$src/userspace/nm" "$pkgdir/usr/bin/nomount-nm"
++
++        # licenses / docs
++        install -m644 "$src/LICENSE" "$pkgdir/usr/share/licenses/${pkgname}/"
++        install -m644 "$src/LICENSE" "$dest/"
++        install -m644 "$_repo_root/README.md" "$dest/" 2>/dev/null || true
++}
+diff --git a/packaging/arch/load-nomount b/packaging/arch/load-nomount
+new file mode 100755
+index 0000000..b23cd63
+--- /dev/null
++++ b/packaging/arch/load-nomount
+@@ -0,0 +1,67 @@
++#!/bin/bash
++# load-nomount - locate, decompress and absolutize-load nomount.ko (host side).
++#
++# Stack convention (mirrors kernelsu-dkms load-kernelsu.in load_one()):
++#   - locate via `modinfo -n nomount` (kmod resolves compressed modules and
++#     both /usr/lib/modules and the /lib symlink); glob fallback over
++#     {updates/dkms,updates,extra} for pre-depmod installs.  NO hardcoded
++#     /lib/modules/%v/extra/nomount.ko path - on this host DKMS installs
++#     compressed modules under /usr/lib/modules/%v/updates/dkms/ as
++#     nomount.ko.zst (PHASE2 design doc section 4.2, fix 4);
++#   - decompress BEFORE piping (zstdcat/xzcat/gzip -dc selected by extension):
++#     the modloader consumes a raw binary stream, kmod's transparent
++#     compression does not apply to a pipe;
++#   - pipe into `modloader -`, which absolutizes the unexported kallsyms-only
++#     imports (init_nsproxy, find_task_by_vpid, put_mnt_ns / mnt_ns_release -
++#     see kernel/src/imports_guard.c).  Plain insmod fails on them by
++#     construction; that IS the fail-closed loader requirement.
++#
++# Fail-closed behavior:
++#   - refuse to load when susfs_guard_lkm is absent (gate ordering precedes
++#     nomount - PHASE2 section 4.2);
++#   - exit 0 with a notice when the module is not installed for the running
++#     kernel, so a pending DKMS rebuild can never block boot.
++[ $EUID = 0 ] || {
++  echo "${0##*/}: Please run as root."
++  exit 1
++}
++
++KVERSION=$(uname -r)
++
++if ! lsmod | grep -qw susfs_guard_lkm; then
++  echo "${0##*/}: susfs_guard_lkm is not loaded - refusing (fail closed)."
++  exit 1
++fi
++
++if lsmod | grep -qw nomount; then
++  echo "${0##*/}: nomount already loaded."
++  exit 0
++fi
++
++KO=$(modinfo -n nomount 2>/dev/null) || KO=""
++if [ -z "$KO" ]; then
++  KO=$(find "/usr/lib/modules/$KVERSION/updates/dkms" \
++            "/usr/lib/modules/$KVERSION/updates" \
++            "/usr/lib/modules/$KVERSION/extra" \
++            -iname 'nomount.ko*' 2>/dev/null | head -n1)
++fi
++
++if [ -z "$KO" ]; then
++  echo "${0##*/}: nomount is not installed for kernel '$KVERSION' - skipping (not an error)."
++  exit 0
++fi
++
++case "$KO" in
++  *.zst) GET_CMD="zstdcat" ;;
++  *.xz)  GET_CMD="xzcat" ;;
++  *.gz)  GET_CMD="gzip -dc" ;;
++  *)     GET_CMD="cat" ;;
++esac
++
++# Strict gate default (PHASE2 section 3.1): nothing is a target until
++# `nm-host regns-auto` registers the container pid.  The (debug-only) ungated
++# override is a sysfs write AFTER load - `echo 0 >
++# /sys/module/nomount/parameters/nm_waydroid_gate` - and applies to the whole
++# host; it is NEVER a rollback state.
++$GET_CMD "$KO" | modloader -
++echo "${0##*/}: nomount loaded from $KO (strict gate armed; register the container with 'nm-host regns-auto')."
+diff --git a/packaging/arch/nm-host b/packaging/arch/nm-host
+new file mode 100755
+index 0000000..0ca4c26
+--- /dev/null
++++ b/packaging/arch/nm-host
+@@ -0,0 +1,53 @@
++#!/bin/bash
++# nm-host - host-side gate registration helper for nomount.
++#
++# regns-auto: poll for the Waydroid container's init HOST pid and write it to
++# the nm_waydroid_init_pid module parameter (PHASE2 design doc section 4.2).
++# The gate setter climbs same-namespace ancestors, so any pid from the
++# container's MAIN mount namespace works; the host namespace is rejected
++# explicitly (fail closed) and <= 0 unregisters (rollback step 2a).
++#
++# Registration is host-only BY DESIGN: there is no keyring command that can
++# register or steer the gate from inside the container.
++[ $EUID = 0 ] || {
++  echo "${0##*/}: Please run as root."
++  exit 1
++}
++
++PARAM=/sys/module/nomount/parameters/nm_waydroid_init_pid
++TIMEOUT=${NOMOUNT_REGNS_TIMEOUT:-120}
++POLL_INTERVAL=2
++
++case "$1" in
++regns-auto)
++  if [ ! -w "$PARAM" ]; then
++    echo "${0##*/}: $PARAM not writable - is the nomount LKM loaded?"
++    exit 1
++  fi
++  deadline=$(( $(date +%s) + TIMEOUT ))
++  while [ "$(date +%s)" -lt "$deadline" ]; do
++    # Host pid of the container's MAIN-namespace init.  lxc-info -P /var/lib/waydroid/lxc -p reports
++    # the HOST pid of the container init (do NOT use 'waydroid shell pidof
++    # init' - inside the container that resolves to 1, which is the
++    # container's pid namespace, not a host pid).
++    PID=$(lxc-info -P /var/lib/waydroid/lxc -n waydroid -p 2>/dev/null | awk '{print $2}')
++    if [ -n "$PID" ] && [ "$PID" -gt 1 ] 2>/dev/null; then
++      if echo "$PID" > "$PARAM" 2>/dev/null; then
++        echo "${0##*/}: registered container init host pid $PID (see 'dmesg | grep \"nomount: gate\"' for the pinned mnt_ns)."
++        exit 0
++      fi
++    fi
++    sleep "$POLL_INTERVAL"
++  done
++  echo "${0##*/}: timed out waiting for the Waydroid container init - the gate stays closed for everyone (fail closed)."
++  exit 1
++  ;;
++unregns)
++  echo -1 > "$PARAM" && \
++    echo "${0##*/}: gate unregistered - strict mode answers false for everyone."
++  ;;
++*)
++  echo "usage: nm-host regns-auto|unregns" >&2
++  exit 2
++  ;;
++esac
+diff --git a/packaging/arch/unload-nomount b/packaging/arch/unload-nomount
+new file mode 100755
+index 0000000..809b228
+--- /dev/null
++++ b/packaging/arch/unload-nomount
+@@ -0,0 +1,45 @@
++#!/bin/bash
++# unload-nomount - drain nomount state, then unload the LKM (host side).
++#
++# Per-command admission policy (PHASE2 design doc section 3.2): clear/del
++# commands are quiesce-class and gate-independent, so the HOST can drain the
++# container's state through the keyring channel.
++#
++# Module refcount contract (PHASE2 section 4.3): module_exit() is void and
++# cannot refuse an unload; delete_module() refuses rmmod with -EBUSY while
++# the module's self-pin is held.  The self-pin condition nm_state_live_locked()
++# counts ALL of: rule leaves, the uid exception array, AND the
++# nm_block_isolated_uids flag - so the drain must clear every one of them.
++# `nm clear all` (NM_CMD_CLEAR_ALL) does exactly that in the 0003 kernel: it
++# resets rules + uids + the block flag (the flag reset is the WAYDROID_HOST_PORT
++# addition; upstream CLEAR_ALL left the flag untouched, which kept the pin
++# held and made rmmod fail with -EBUSY - blocking fix).
++# Never force-unload: a refcount stuck > 0 after a successful clear is a
++# leak indicator (fail safe).
++[ $EUID = 0 ] || {
++  echo "${0##*/}: Please run as root."
++  exit 1
++}
++
++NM=/usr/bin/nomount-nm
++PARAM=/sys/module/nomount/parameters/nm_waydroid_init_pid
++
++if ! lsmod | grep -qw nomount; then
++  echo "${0##*/}: nomount not loaded."
++  exit 0
++fi
++
++echo "${0##*/}: unregistering the gate first (nm_waydroid_init_pid=-1 - fail-closed rollback step 2a)..."
++echo -1 > "$PARAM" 2>/dev/null || echo "${0##*/}: could not write $PARAM (continuing)."
++
++echo "${0##*/}: draining live state via keyring: rules + uid exceptions + nm_block_isolated_uids (nm clear all, quiesce-class)..."
++"$NM" clear all || echo "${0##*/}: nm clear all failed (continuing - rmmod will be refused if any state remains)."
++
++echo "${0##*/}: rmmod nomount..."
++if ! rmmod nomount; then
++  echo "${0##*/}: rmmod refused (module refcount > 0: live rules, open redirected fds, or a leak)."
++  echo "${0##*/}: check 'lsmod | grep nomount', 'waydroid shell nm rule list' and dmesg; DO NOT force-unload (PHASE2 section 4.3)."
++  exit 1
++fi
++
++echo "${0##*/}: nomount unloaded (op tables restored, RCU grace logged in dmesg)."
+diff --git a/packaging/arch/waydroid-nomount-gate-reg.service b/packaging/arch/waydroid-nomount-gate-reg.service
+new file mode 100644
+index 0000000..b4063f4
+--- /dev/null
++++ b/packaging/arch/waydroid-nomount-gate-reg.service
+@@ -0,0 +1,36 @@
++# waydroid-nomount-gate-reg.service - register the container mnt_ns with the
++# nomount strict gate (host side).
++#
++# Until this unit succeeds, the gate answers false for EVERYONE (fail closed):
++# nomount is loaded but inert.  The metamodule's availability probe
++# (`nm version`) is a read-only command class and works pre-registration
++# (PHASE2 design doc sections 3.2/5.1), so container boot cannot false-trigger
++# disable_module while this unit is still polling.
++#
++# Restart hardening (live-validated layout): regns-auto can fail while the
++# Waydroid Android session comes up late after boot (TimeoutStartSec=150).
++# With Restart=on-failure + RestartSec=5 the unit retries indefinitely and
++# StartLimitIntervalSec=0 removes the default start-rate limit so the retries
++# never collapse into a permanent start-limit-hit.  ExecStop (unregns) runs on
++# the clean-stop path (BindsTo -> container stop); a failed ExecStart leaves
++# the gate closed anyway (fail closed).
++[Unit]
++Description=Register Waydroid container mnt_ns with nomount strict gate
++Documentation=https://github.com/PGK-FelgoKrauz/nomount-dkms
++Requires=waydroid-nomount-load.service
++After=waydroid-nomount-load.service waydroid-container.service
++Before=waydroid-kernelsu-boot.service
++BindsTo=waydroid-container.service
++StartLimitIntervalSec=0
++
++[Service]
++Type=oneshot
++RemainAfterExit=yes
++ExecStart=/usr/bin/nm-host regns-auto
++ExecStop=/usr/bin/nm-host unregns
++TimeoutStartSec=150
++Restart=on-failure
++RestartSec=5
++
++[Install]
++WantedBy=waydroid-container.service
+diff --git a/packaging/arch/waydroid-nomount-load.service b/packaging/arch/waydroid-nomount-load.service
+new file mode 100644
+index 0000000..3a3e216
+--- /dev/null
++++ b/packaging/arch/waydroid-nomount-load.service
+@@ -0,0 +1,21 @@
++# waydroid-nomount-load.service - load the nomount DKMS LKM (host side).
++#
++# NOTE: deliberately NO ConditionPathExists on a hardcoded module path (fix 4,
++# PHASE2 design doc section 4.2): DKMS installs compressed modules under
++# /usr/lib/modules/%v/updates/dkms/ on this host, and load-nomount locates the
++# module via `modinfo -n nomount`, degrading gracefully (exit 0) when it is
++# not installed for the running kernel.
++[Unit]
++Description=Load nomount DKMS LKM (Waydroid-gated VFS redirection, strict fail-closed gate)
++Documentation=https://github.com/PGK-FelgoKrauz/nomount-dkms
++After=waydroid-susfs-gate.service waydroid-kernelsu-boot.service
++Before=waydroid-container.service
++
++[Service]
++Type=oneshot
++RemainAfterExit=yes
++ExecStart=/usr/bin/load-nomount
++ExecStop=/usr/bin/unload-nomount
++
++[Install]
++WantedBy=multi-user.target
+diff --git a/userspace/Makefile b/userspace/Makefile
+new file mode 100644
+index 0000000..e8f5fc1
+--- /dev/null
++++ b/userspace/Makefile
+@@ -0,0 +1,20 @@
++# Makefile for the NoMount userspace CLI (nomount-nm on the host).
++#
++# WAYDROID_HOST_PORT (PHASE2 design doc section 1): the same upstream source
++# builds unchanged for the host; the Android-side binary ships prebuilt in
++# module/customize.sh (bin/nm-$ARCH_BIN).  Host installs MUST NOT name the
++# binary /usr/bin/nm - that name belongs to binutils - hence nomount-nm in
++# the PKGBUILD.  The CLI talks to the kernel LKM through the keyring payload
++# channel (syscall(SYS_add_key, "nomount", ...)) - no libkeyutils dependency.
++CC ?= gcc
++CFLAGS ?= -O2 -Wall -Wextra -std=gnu11
++
++all: nm
++
++nm: src/nm.c src/nm.h
++	$(CC) $(CFLAGS) -o $@ src/nm.c
++
++clean:
++	rm -f nm
++
++.PHONY: all clean
+-- 
+2.47.3
+
